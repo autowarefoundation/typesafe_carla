@@ -39,8 +39,9 @@ gear change time (none above a two-wheeler's first gear, whose change-up
 speed is its maximum); engine braking (engine speed × brake effect on every
 driven wheel) with the throttle released; each wheel's brake torque, up to
 the tyres' grip; the body's linear damping and aerodynamic drag. A vehicle
-at rest pulls away only past 0.3 m/s² of drive (CARLA's cars do not creep
-off at throttle 0.2). Measured against CARLA 1.0's step responses of
+at rest pulls away only past 0.3 m/s² of drive, net of gravity along the
+grade (CARLA's cars do not creep off at throttle 0.2; a grade holds a drive
+up it back and helps one down it), and stays put without a drive. Measured against CARLA 1.0's step responses of
 `vehicle.mini.cooper`, `vehicle.kia.niro`, `vehicle.kawasaki.ninja` and
 `vehicle.gazelle.omafiets` (throttle, coasting and braking, on
 EuroNcapTrack): within 1-3 km/h RMS.
