@@ -357,11 +357,15 @@ impl Powertrain {
         retard = retard.min(mass * GRAVITY * SURFACE_FRICTION * self.grip);
         let resist = LINEAR_DAMPING * mass * speed.abs() + self.drag * AIR_DENSITY * speed * speed;
         if !moving {
-            // At rest: held unless the drive pulls it away.
-            if drive.abs() < mass * (BREAKAWAY + g_slope.abs()) {
+            // At rest: held unless the drive pulls it away, with gravity along
+            // the grade: against a drive uphill, with it downhill. A drive down
+            // a grade pulls away at a lighter throttle than on the flat, not
+            // at a heavier one. Without a drive the vehicle stays put.
+            let pull = drive - mass * g_slope;
+            if drive == 0.0 || pull * drive.signum() < mass * BREAKAWAY {
                 return 0.0;
             }
-            return drive / mass - g_slope;
+            return pull / mass;
         }
         drive / mass - speed.signum() * (retard + resist) / mass - g_slope
     }
@@ -380,6 +384,32 @@ mod tests {
             v = (v + a * 0.05).max(0.0);
         }
         v
+    }
+
+    /// The speed after `seconds` from rest on a grade of `pitch_deg` (nose up
+    /// positive), at `throttle`.
+    fn from_rest_on(bp: &str, pitch_deg: f32, throttle: f32, seconds: f32) -> f32 {
+        let p = Powertrain::of(bp).unwrap();
+        let g_slope = GRAVITY * pitch_deg.to_radians().sin();
+        let mut s = p.state_at(0.0);
+        let mut v = 0.0f32;
+        for _ in 0..(seconds / 0.05) as usize {
+            let a = p.step(&mut s, p.mass, v, throttle, 0.0, 0.0, false, g_slope, 0.05);
+            v = (v + a * 0.05).max(0.0);
+        }
+        v
+    }
+
+    #[test]
+    fn a_grade_helps_a_drive_down_it_and_holds_one_up_it() {
+        let flat = from_rest_on("vehicle.mini.cooper", 0.0, 0.3, 3.0);
+        assert!(flat > 0.0);
+        // Down 2.7 degrees, throttle 0.3 pulls away, and faster than on the flat.
+        assert!(from_rest_on("vehicle.mini.cooper", -2.7, 0.3, 3.0) > flat);
+        // Up 2.7 degrees it does not: the drive is short of gravity and breakaway.
+        assert_eq!(from_rest_on("vehicle.mini.cooper", 2.7, 0.3, 3.0), 0.0);
+        // Without a drive, a vehicle at rest stays put on a grade.
+        assert_eq!(from_rest_on("vehicle.mini.cooper", -2.7, 0.0, 3.0), 0.0);
     }
 
     // CARLA 1.0's step responses (probe on EuroNcapTrack, dt 0.05).
