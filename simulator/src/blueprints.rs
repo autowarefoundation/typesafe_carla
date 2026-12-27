@@ -4,6 +4,7 @@ use crate::msg::{attr_type as at, b, list, s, u, Vec3};
 use crate::powertrain::carla_blueprints;
 use rmpv::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Whether the library keeps the CARLA 0.9.x names beside CARLA UE5's own
 /// (`--legacy-blueprints`). Without them it is CARLA 1.0's: clients that
@@ -88,6 +89,10 @@ pub struct Blueprint {
     pub wheels: u32,
     pub base_type: &'static str,
     pub attrs: Vec<AttrDef>,
+    /// A content pack's vehicle: the physics control CARLA reports for it
+    /// (its entry of the pack's `VehicleMeasurements.json`). CARLA's own
+    /// vehicles have theirs in `data/carla-1.0-blueprints.json`.
+    pub physics: Option<Arc<serde_json::Value>>,
 }
 
 impl Blueprint {
@@ -502,6 +507,7 @@ fn library_with(legacy: bool) -> Vec<Blueprint> {
             extent: Vec3::new(ex, ey, ez),
             centre: Vec3::new(0.0, 0.0, ez),
             wheels,
+            physics: None,
             base_type: base,
             attrs: vec![
                 rec(
@@ -548,6 +554,7 @@ fn library_with(legacy: bool) -> Vec<Blueprint> {
             extent: Vec3::new(r, r, h),
             centre: Vec3::ZERO,
             wheels: 0,
+            physics: None,
             base_type: "pedestrian",
             attrs: vec![
                 rec("role_name", at::STRING, &["pedestrian"]),
@@ -581,6 +588,7 @@ fn library_with(legacy: bool) -> Vec<Blueprint> {
         extent: Vec3::ZERO,
         centre: Vec3::ZERO,
         wheels: 0,
+        physics: None,
         base_type: "",
         attrs: vec![rec("role_name", at::STRING, &["walker_controller"])],
     });
@@ -597,6 +605,7 @@ fn library_with(legacy: bool) -> Vec<Blueprint> {
             extent: Vec3::ZERO,
             centre: Vec3::ZERO,
             wheels: 0,
+            physics: None,
             base_type: "",
             attrs,
         }
@@ -693,6 +702,94 @@ fn library_with(legacy: bool) -> Vec<Blueprint> {
     out
 }
 
+/// The library with the vehicles of the mounted content packs, as CARLA's
+/// `AVehicleActorFactory` merges a pack's catalog into its own
+/// (`UCarlaContentPackManager::MergeCatalog`): a vehicle of an id the library
+/// has replaces it, any other is added; a later pack wins. A pack vehicle
+/// is offered only with its measurement (`content::MEASUREMENTS`).
+pub fn with_packs(mut library: Vec<Blueprint>, packs: &[crate::content::Pack]) -> Vec<Blueprint> {
+    for v in packs.iter().filter(|p| p.mounted).flat_map(|p| &p.vehicles) {
+        let Some(bp) = pack_vehicle(v) else { continue };
+        match library.iter().position(|b| b.id == bp.id) {
+            Some(k) => library[k] = bp,
+            None => library.push(bp),
+        }
+    }
+    library
+}
+
+/// `Blueprint::base_type` of a catalog's `BaseType` (the semantic tag and
+/// the generic mass go by it).
+fn known_base_type(base: &str) -> &'static str {
+    match base {
+        "car" => "car",
+        "truck" => "truck",
+        "van" => "van",
+        "bus" => "bus",
+        "motorcycle" => "motorcycle",
+        "bicycle" => "bicycle",
+        _ => "",
+    }
+}
+
+/// A pack's vehicle as `UActorBlueprintFunctionLibrary::MakeVehicleDefinition`
+/// defines it, with the box CARLA measured; `None` without a measurement.
+pub fn pack_vehicle(v: &crate::content::PackVehicle) -> Option<Blueprint> {
+    let m = v.measured.clone()?;
+    let v3 = |j: &serde_json::Value| -> Option<Vec3> {
+        let k = |i: usize| j.get(i)?.as_f64().map(|x| x as f32);
+        Some(Vec3::new(k(0)?, k(1)?, k(2)?))
+    };
+    let (extent, centre) = (v3(&m["extent"])?, v3(&m["centre"])?);
+    let id = v.id();
+    let mut attrs = common_attrs(&id, &["autopilot", "scenario", "ego_vehicle"]);
+    attrs.push(rec("ros_publish_tf", at::BOOL, &["true"]));
+    if !v.recommended_colors.is_empty() {
+        let colors: Vec<&str> = v.recommended_colors.iter().map(String::as_str).collect();
+        attrs.push(rec("color", at::RGB, &colors));
+    }
+    if !v.supported_drivers.is_empty() {
+        let drivers: Vec<String> = v.supported_drivers.iter().map(|d| d.to_string()).collect();
+        let drivers: Vec<&str> = drivers.iter().map(String::as_str).collect();
+        attrs.push(rec("driver_id", at::INT, &drivers));
+    }
+    let flag = |b: bool| if b { "true" } else { "false" };
+    attrs.extend([
+        rec("sticky_control", at::BOOL, &["true"]),
+        rec("terramechanics", at::BOOL, &["false"]),
+        rec("ros2_ackermann_control", at::BOOL, &["false"]),
+        rec("ros2_autoware_control", at::BOOL, &["false"]),
+        a("object_type", at::STRING, &v.object_type, false),
+        a("base_type", at::STRING, &v.base_type, false),
+        a("special_type", at::STRING, &v.special_type, false),
+        a(
+            "number_of_wheels",
+            at::INT,
+            &v.number_of_wheels.to_string(),
+            false,
+        ),
+        a("generation", at::INT, &v.generation.to_string(), false),
+        a(
+            "has_dynamic_doors",
+            at::BOOL,
+            flag(v.has_dynamic_doors),
+            false,
+        ),
+        a("has_lights", at::BOOL, flag(v.has_lights), false),
+    ]);
+    Some(Blueprint {
+        tags: id.replace('.', ","),
+        id,
+        kind: BpKind::Vehicle,
+        extent,
+        centre,
+        wheels: v.number_of_wheels.max(0) as u32,
+        base_type: known_base_type(&v.base_type),
+        physics: Some(m),
+        attrs,
+    })
+}
+
 /// Whether CARLA 1.0's library has a blueprint of this id.
 fn is_carla_ue5(id: &str) -> bool {
     let data = carla_blueprints();
@@ -777,6 +874,7 @@ fn props(out: &mut Vec<Blueprint>) {
             extent: v3(&p["extent"]),
             centre: v3(&p["centre"]),
             wheels: 0,
+            physics: None,
             base_type: "",
             attrs,
         });
@@ -796,6 +894,7 @@ fn props(out: &mut Vec<Blueprint>) {
         extent: UNKNOWN_MESH_EXTENT,
         centre: Vec3::new(0.0, 0.0, UNKNOWN_MESH_EXTENT.z),
         wheels: 0,
+        physics: None,
         base_type: "",
         attrs,
     });

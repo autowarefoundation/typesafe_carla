@@ -245,6 +245,7 @@ pub fn main(argv: Vec<String>) -> i32 {
                 .join(", ")
         );
     }
+    w.refresh_blueprints();
     let carla_ref = args
         .carla_ref
         .clone()

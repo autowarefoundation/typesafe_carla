@@ -14,7 +14,7 @@
 
 use serde_json::Value as Json;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const GRAVITY: f32 = 9.81;
 const AIR_DENSITY: f32 = 1.225;
@@ -207,20 +207,23 @@ impl Powertrain {
     }
 
     /// The blueprint's powertrain on CARLA 1.0, if it has one there.
-    pub fn of(blueprint: &str) -> Option<&'static Powertrain> {
-        static TABLE: OnceLock<HashMap<String, Powertrain>> = OnceLock::new();
+    pub fn of(blueprint: &str) -> Option<Arc<Powertrain>> {
+        static TABLE: OnceLock<HashMap<String, Arc<Powertrain>>> = OnceLock::new();
         TABLE
             .get_or_init(|| {
                 carla_blueprints()["vehicles"]
                     .as_object()
                     .map(|m| {
                         m.iter()
-                            .filter_map(|(k, v)| Some((k.clone(), Powertrain::from_json(v)?)))
+                            .filter_map(|(k, v)| {
+                                Some((k.clone(), Arc::new(Powertrain::from_json(v)?)))
+                            })
                             .collect()
                     })
                     .unwrap_or_default()
             })
             .get(blueprint)
+            .cloned()
     }
 
     /// Engine torque at `rpm` with the throttle wide open (N m).

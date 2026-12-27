@@ -7,7 +7,12 @@
 //! - **Content packs** (CARLA ue58-dev `Docs/content_authoring_packs.md`): a
 //!   folder holding `carla-pack.json`, whose `maps` name each map's package and
 //!   its OpenDRIVE (relative to the pack's `Content/`). mini-carla runs the
-//!   OpenDRIVE alone; the cooked containers are not read.
+//!   OpenDRIVE alone; the cooked containers are not read. A pack's vehicles
+//!   come from its catalogs (`Content/Config/VehicleParameters.json`,
+//!   `Vehicles.json`, as CARLA's `AVehicleActorFactory` reads them), with
+//!   the box and physics control CARLA reports for each, which
+//!   `tools/carla_blueprints.py --pack` measures into
+//!   `Content/Config/VehicleMeasurements.json` ([`MEASUREMENTS`]).
 
 use rmpv::Value;
 #[cfg(feature = "fetch")]
@@ -15,6 +20,7 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "fetch")]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The carla-content commit the town catalog is pinned to (branch
 /// `ue58-dev-carla`).
@@ -223,6 +229,136 @@ pub struct PackMap {
     pub autoware: Option<crate::occlusion::AutowareMap>,
 }
 
+/// The vehicle catalogs CARLA reads from a mounted pack's `Content/Config/`
+/// (`AVehicleActorFactory::GetDefinitions`), in its order: a later entry of
+/// the same make.model replaces an earlier one. (CARLA also reads
+/// `<Map>/Vehicles.json` for the map loaded; mini-carla does not.)
+pub const VEHICLE_CATALOGS: &[&str] = &["VehicleParameters.json", "Vehicles.json"];
+/// What CARLA reports for each of the pack's vehicles -- its bounding box and
+/// physics control, the entry `data/carla-1.0-blueprints.json` has for one of
+/// CARLA's own -- under `vehicles.<blueprint id>`. Written by
+/// `tools/carla_blueprints.py --pack` from a CARLA server with the pack
+/// mounted; CARLA itself does not read it.
+pub const MEASUREMENTS: &str = "VehicleMeasurements.json";
+
+/// One entry of a pack's vehicle catalog: CARLA's `FVehicleParameters`.
+#[derive(Clone, Debug, Default)]
+pub struct PackVehicle {
+    pub make: String,
+    pub model: String,
+    pub class: String,
+    pub number_of_wheels: i64,
+    pub generation: i64,
+    pub object_type: String,
+    pub base_type: String,
+    pub special_type: String,
+    pub has_dynamic_doors: bool,
+    pub has_lights: bool,
+    /// `R,G,B` (CARLA's `ColorToFString`).
+    pub recommended_colors: Vec<String>,
+    pub supported_drivers: Vec<i64>,
+    /// Its entry of the pack's [`MEASUREMENTS`]; a vehicle without one has
+    /// no box mini-carla could give it, and is not offered.
+    pub measured: Option<Arc<serde_json::Value>>,
+}
+
+impl PackVehicle {
+    /// `vehicle.<make>.<model>`, lower case (CARLA's `FillIdAndTags`).
+    pub fn id(&self) -> String {
+        format!("vehicle.{}.{}", self.make, self.model).to_lowercase()
+    }
+
+    /// As `AVehicleActorFactory::JsonToFVehicleParameters` reads one: every
+    /// field optional.
+    fn from_json(v: &serde_json::Value) -> PackVehicle {
+        let int = |k: &str| v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0) as i64;
+        let flag = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+        let list = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default()
+        };
+        PackVehicle {
+            make: json_str(v, "Make"),
+            model: json_str(v, "Model"),
+            class: json_str(v, "Class"),
+            number_of_wheels: int("NumberOfWheels"),
+            generation: int("Generation"),
+            object_type: json_str(v, "ObjectType"),
+            base_type: json_str(v, "BaseType"),
+            special_type: json_str(v, "SpecialType"),
+            has_dynamic_doors: flag("HasDynamicDoors"),
+            has_lights: flag("HasLights"),
+            recommended_colors: list("RecommendedColors")
+                .iter()
+                .map(|c| {
+                    let k = |n: &str| c.get(n).and_then(|x| x.as_i64()).unwrap_or(0);
+                    format!("{},{},{}", k("R"), k("G"), k("B"))
+                })
+                .collect(),
+            supported_drivers: list("SupportedDrivers")
+                .iter()
+                .filter_map(|d| d.as_f64().map(|d| d as i64))
+                .collect(),
+            measured: None,
+        }
+    }
+}
+
+/// The vehicles of the pack in `dir`, with their measurements. A catalog
+/// that does not parse is reported and skipped, as CARLA logs and skips it.
+fn read_vehicles(dir: &Path, name: &str) -> Vec<PackVehicle> {
+    let config = dir.join("Content").join("Config");
+    let mut out: Vec<PackVehicle> = vec![];
+    for catalog in VEHICLE_CATALOGS {
+        let path = config.join(catalog);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+            eprintln!(
+                "mini-carla: content pack {name}: failed to parse vehicle parameters from {}",
+                path.display()
+            );
+            continue;
+        };
+        for v in json
+            .get("Vehicles")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter(|v| v.is_object())
+        {
+            let v = PackVehicle::from_json(v);
+            match out.iter().position(|o| o.id() == v.id()) {
+                Some(k) => out[k] = v,
+                None => out.push(v),
+            }
+        }
+    }
+    if out.is_empty() {
+        return out;
+    }
+    let path = config.join(MEASUREMENTS);
+    let measured: serde_json::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    for v in &mut out {
+        v.measured = measured["vehicles"].get(v.id()).cloned().map(Arc::new);
+        if v.measured.is_none() {
+            eprintln!(
+                "mini-carla: content pack {name}: {} is not offered: {} has no measurement of it \
+                 (run tools/carla_blueprints.py --pack against a CARLA server with the pack mounted)",
+                v.id(),
+                path.display()
+            );
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct Pack {
     pub name: String,
@@ -232,6 +368,8 @@ pub struct Pack {
     pub path: PathBuf,
     pub mounted: bool,
     pub maps: Vec<PackMap>,
+    /// Its vehicle catalogs' entries ([`VEHICLE_CATALOGS`]).
+    pub vehicles: Vec<PackVehicle>,
 }
 
 fn json_str(v: &serde_json::Value, key: &str) -> String {
@@ -300,6 +438,7 @@ impl Pack {
                 autoware,
             });
         }
+        let vehicles = read_vehicles(&dir, &name);
         let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
         Ok(Pack {
             name,
@@ -308,6 +447,7 @@ impl Pack {
             path: dir,
             mounted: false,
             maps,
+            vehicles,
         })
     }
 
