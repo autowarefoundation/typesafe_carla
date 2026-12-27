@@ -1335,6 +1335,144 @@ mod tests {
         assert!(rear.x.abs() < 0.01, "{rear:?}");
     }
 
+    /// A content pack with one vehicle in its catalog and what a CARLA
+    /// server reported for it (synthetic: a fuso's physics control with a box
+    /// and wheels of its own), and one vehicle nobody measured.
+    fn vehicle_pack(tag: &str) -> std::path::PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("mini-carla-test-{tag}-{}", std::process::id()));
+        let dir = root.join("BusPack");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(dir.join("Content/Config")).unwrap();
+        std::fs::write(
+            dir.join("carla-pack.json"),
+            r#"{"name": "BusPack", "version": "1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Content/Config/Vehicles.json"),
+            r#"{"Vehicles": [
+                {"Make": "Acme", "Model": "Bus7", "Class": "/BusPack/Blueprints/BP_Bus7.BP_Bus7_C",
+                 "NumberOfWheels": 4, "Generation": 3, "ObjectType": "", "BaseType": "bus",
+                 "SpecialType": "electric", "HasDynamicDoors": false, "HasLights": false,
+                 "RecommendedColors": [], "SupportedDrivers": []},
+                {"Make": "Acme", "Model": "Unmeasured", "NumberOfWheels": 4, "BaseType": "car"}]}"#,
+        )
+        .unwrap();
+        let mut m =
+            crate::powertrain::carla_blueprints()["vehicles"]["vehicle.fuso.mitsubishi"].clone();
+        m["extent"] = serde_json::json!([3.5, 1.2, 1.5]);
+        m["centre"] = serde_json::json!([0.0, 0.01, 1.5]);
+        m["mass"] = serde_json::json!(7000.0);
+        for (k, (x, y)) in [(2.4, -0.85), (2.4, 0.85), (-2.2, -0.8), (-2.2, 0.8)]
+            .into_iter()
+            .enumerate()
+        {
+            m["wheels"][k]["offset_x"] = serde_json::json!(x);
+            m["wheels"][k]["offset_y"] = serde_json::json!(y);
+            m["wheels"][k]["max_steer_angle"] = serde_json::json!(if k < 2 { 45.0 } else { 0.0 });
+        }
+        let measured = serde_json::json!({"carla": "1.0", "vehicles": {"vehicle.acme.bus7": m}});
+        std::fs::write(
+            dir.join("Content/Config")
+                .join(crate::content::MEASUREMENTS),
+            measured.to_string(),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_packs_vehicle_is_what_carla_measured() {
+        let dir = vehicle_pack("vehicle");
+        let mut w = world();
+        let ids = |w: &mut World| -> Vec<String> {
+            let defs = handle(w, "get_actor_definitions", &[]).unwrap();
+            // [[1, [[uid, id, tags, attributes], ...]]]
+            let defs = arr(&defs, 1).unwrap()[0].clone();
+            let Value::Array(defs) = arr(&defs, 2).unwrap()[1].clone() else {
+                panic!()
+            };
+            defs.iter()
+                .map(|d| as_str(&arr(d, 4).unwrap()[1]).unwrap())
+                .collect()
+        };
+        assert!(!ids(&mut w).contains(&"vehicle.acme.bus7".to_string()));
+        handle(
+            &mut w,
+            "mount_content_pack",
+            &[Value::from(dir.to_string_lossy().as_ref())],
+        )
+        .unwrap();
+        // Bound at once, as CARLA binds a mounted pack's definitions; the
+        // unmeasured one is not offered.
+        let now = ids(&mut w);
+        assert!(now.contains(&"vehicle.acme.bus7".to_string()), "{now:?}");
+        assert!(!now.contains(&"vehicle.acme.unmeasured".to_string()));
+        let bp = w
+            .blueprints
+            .iter()
+            .find(|b| b.id == "vehicle.acme.bus7")
+            .unwrap()
+            .clone();
+        let attr = |k: &str| bp.attrs.iter().find(|a| a.id == k).map(|a| a.value.clone());
+        assert_eq!(attr("base_type").as_deref(), Some("bus"));
+        assert_eq!(attr("special_type").as_deref(), Some("electric"));
+        assert_eq!(attr("number_of_wheels").as_deref(), Some("4"));
+        assert_eq!(attr("generation").as_deref(), Some("3"));
+        assert_eq!(attr("has_lights").as_deref(), Some("false"));
+        assert_eq!(attr("ros_name").as_deref(), Some("vehicle.acme.bus7"));
+        assert_eq!(
+            attr("color"),
+            None,
+            "CARLA has no color without RecommendedColors"
+        );
+        assert_eq!(bp.semantic_tag(), 16);
+
+        let tf = Transform {
+            location: Vec3::new(10.0, 20.0, 1.0),
+            rotation: Rotation {
+                pitch: 0.0,
+                yaw: 90.0,
+                roll: 0.0,
+            },
+        };
+        let id = w.spawn(desc_of("vehicle.acme.bus7"), tf, 0).unwrap();
+        let a = &w.actors[&id];
+        assert_eq!(a.bbox.extent, Vec3::new(3.5, 1.2, 1.5));
+        assert_eq!(a.bbox.location, Vec3::new(0.0, 0.01, 1.5));
+        let Kind::Vehicle(v) = &a.kind else { panic!() };
+        assert_eq!(v.mass, 7000.0);
+        assert!((v.wheelbase - 4.6).abs() < 1e-4, "{}", v.wheelbase);
+        assert!((v.rear_axle - 2.2).abs() < 1e-4, "{}", v.rear_axle);
+        assert!((v.max_steer_deg - 45.0).abs() < 1e-4);
+        // get_physics_control: the wheels where CARLA has them, in world metres.
+        let pc = physics_control_value(v, a.bbox.extent, &a.tf, Vec3::ZERO, 0.05);
+        let wheels = match &arr(&pc, 30).unwrap()[28] {
+            Value::Array(x) => x.clone(),
+            _ => panic!(),
+        };
+        let at = |k: usize| Vec3::from_value(&arr(&wheels[k], 38).unwrap()[35]).unwrap();
+        let fl = at(0).sub(&a.tf.location);
+        // yaw 90: forward is +y, CARLA's right is -x
+        assert!(
+            (fl.y - 2.4).abs() < 0.01 && (fl.x - 0.85).abs() < 0.01,
+            "{fl:?}"
+        );
+        let rr = at(3).sub(&a.tf.location);
+        assert!(
+            (rr.y + 2.2).abs() < 0.01 && (rr.x + 0.8).abs() < 0.01,
+            "{rr:?}"
+        );
+        let steer = |k: usize| as_f64(&arr(&wheels[k], 38).unwrap()[10]).unwrap();
+        assert_eq!((steer(0), steer(2)), (45.0, 0.0));
+
+        w.destroy(id);
+        handle(&mut w, "unmount_content_pack", &[Value::from("BusPack")]).unwrap();
+        assert!(!ids(&mut w).contains(&"vehicle.acme.bus7".to_string()));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
     #[test]
     fn spawn_and_batch() {
         let mut w = world();

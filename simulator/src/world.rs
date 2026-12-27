@@ -107,7 +107,9 @@ pub struct VehicleModel {
     pub road: Option<RoadPos>,
     /// Its blueprint's CARLA powertrain and brakes, where known; else the
     /// generic model.
-    pub powertrain: Option<&'static Powertrain>,
+    pub powertrain: Option<Arc<Powertrain>>,
+    /// A content pack vehicle's physics control (`Blueprint::physics`).
+    pub pack_physics: Option<Arc<serde_json::Value>>,
     pub drive: DriveState,
     /// The pedals and steering the vehicle's physics act on: the control
     /// it was given, followed at Chaos's input rates (`InputRate`).
@@ -616,7 +618,7 @@ fn step_vehicle(map: &OpenDrive, a: &mut Actor, dt: f32) {
     let kmh = v.speed.abs() * 3.6;
     // The blueprint's steering curve, less authority at speed (else a
     // generic one).
-    let authority = match v.powertrain {
+    let authority = match &v.powertrain {
         Some(p) => p.steer_authority(kmh),
         None => 1.0 / (1.0 + kmh / 60.0),
     };
@@ -632,7 +634,7 @@ fn step_vehicle(map: &OpenDrive, a: &mut Actor, dt: f32) {
         };
         let kp = v.ackermann_settings[0].max(0.05) * 10.0;
         accel_cmd = (kp * (ack.speed - v.speed)).clamp(-8.0, max_acc) + g_slope;
-    } else if let Some(p) = v.powertrain {
+    } else if let Some(p) = v.powertrain.clone() {
         let c = v.control;
         v.inputs.follow(&c, dt);
         let i = v.inputs;
@@ -954,7 +956,16 @@ impl World {
         }
         pack.mounted = true;
         self.packs.push(pack);
+        // CARLA binds the definitions a pack adds at once
+        // (`ActorDispatcher::BindNewDefinitions`), without a world load.
+        self.refresh_blueprints();
         Ok(self.packs.last().unwrap())
+    }
+
+    /// The blueprint library with the mounted packs' vehicles
+    /// (`blueprints::with_packs`).
+    pub fn refresh_blueprints(&mut self) {
+        self.blueprints = blueprints::with_packs(blueprints::library(), &self.packs);
     }
 
     /// Unmounts the pack `name`, as `client.unmount_content_pack` does: the
@@ -980,6 +991,8 @@ impl World {
             ));
         }
         pack.mounted = false;
+        // Its definitions go (`AVehicleActorFactory::ReleaseContentPack`).
+        self.refresh_blueprints();
         Ok(())
     }
 
@@ -2179,7 +2192,11 @@ impl World {
 
 impl VehicleModel {
     pub fn new(bp: &Blueprint) -> VehicleModel {
-        let powertrain = Powertrain::of(&bp.id);
+        // A content pack's vehicle carries what CARLA reported for it.
+        let powertrain = match &bp.physics {
+            Some(pc) => Powertrain::from_json(pc).map(Arc::new),
+            None => Powertrain::of(&bp.id),
+        };
         let mut v = VehicleModel {
             control: VehicleControl::default(),
             ackermann: None,
@@ -2204,12 +2221,13 @@ impl VehicleModel {
             physics_control: None,
             wheels: bp.wheels,
             road: None,
-            powertrain,
+            powertrain: powertrain.clone(),
             drive: DriveState::default(),
             inputs: Inputs::default(),
             blueprint: Some(bp.id.clone()),
+            pack_physics: bp.physics.clone(),
         };
-        if let Some(p) = powertrain {
+        if let Some(p) = &v.powertrain {
             v.mass = p.mass;
             if p.max_steer_deg > 0.0 {
                 v.max_steer_deg = p.max_steer_deg;
@@ -2222,8 +2240,12 @@ impl VehicleModel {
         v
     }
 
-    /// Its blueprint's physics control on CARLA 1.0, if known.
-    pub fn carla_physics(&self) -> Option<&'static serde_json::Value> {
+    /// Its blueprint's physics control on CARLA (a content pack's vehicle's
+    /// as its pack measured it), if known.
+    pub fn carla_physics(&self) -> Option<&serde_json::Value> {
+        if let Some(pc) = &self.pack_physics {
+            return Some(pc);
+        }
         self.blueprint
             .as_deref()
             .and_then(|id| crate::powertrain::carla_blueprints()["vehicles"].get(id))
@@ -2233,7 +2255,7 @@ impl VehicleModel {
     /// does: the gearbox and engine follow at once.
     pub fn set_speed(&mut self, speed: f32) {
         self.speed = speed;
-        if let Some(p) = self.powertrain {
+        if let Some(p) = &self.powertrain {
             self.drive = p.state_at(speed.abs());
         }
     }
@@ -2952,6 +2974,7 @@ mod pack_tests {
                 xodr: Some(xodr.to_path_buf()),
                 autoware: None,
             }],
+            vehicles: vec![],
         }
     }
 

@@ -478,7 +478,7 @@ impl Recorder {
             put_u32(b, *id);
             // Chaos's forward speed (cm/s) and engine speed over its maximum.
             put_f32(b, v.speed * 100.0);
-            let max_rpm = v.powertrain.map(|p| p.max_rpm()).unwrap_or(0.0);
+            let max_rpm = v.powertrain.as_ref().map(|p| p.max_rpm()).unwrap_or(0.0);
             put_f32(
                 b,
                 if max_rpm > 0.0 {

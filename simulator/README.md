@@ -157,7 +157,8 @@ repository (`Maps/OpenDrive/Town01_Opt.xodr`) is appended to, for a mirror.
 
 A [CARLA content pack](https://github.com/carla-simulator/carla/blob/ue58-dev/Docs/content_authoring_packs.md)
 is a folder holding `carla-pack.json`. mini-carla handles them as a CARLA
-server does, reading only the manifest and each map's OpenDRIVE:
+server does, reading only the manifest, each map's OpenDRIVE and the vehicle
+catalogs ([A pack's vehicles](#a-packs-vehicles)):
 
 - at start it mounts every pack folder inside the directories of
   `--packs-dir DIR[;DIR...]` (CARLA's `-carla-packs=`) and `$CARLA_PACKS`;
@@ -173,6 +174,32 @@ So a pack deployed with carla-pack-registry (`carla-pack install --server`)
 works unchanged. Base release, platform and the cooked containers are not
 checked: a pack built for any CARLA release mounts. A map without an `xodr`
 in the manifest cannot be loaded.
+
+#### A pack's vehicles
+
+CARLA offers the vehicles of a mounted pack's catalogs
+(`Content/Config/VehicleParameters.json`, then `Vehicles.json`; a later entry
+of the same make and model replaces an earlier one) as `vehicle.<make>.<model>`
+blueprints, bound at once on `mount_content_pack` and gone on unmount. Their
+box and wheels come from the pack's Blueprint asset, which mini-carla cannot
+read, so a pack carries what a CARLA server reports for each in
+`Content/Config/VehicleMeasurements.json` (CARLA ignores the file):
+
+```bash
+# on a CARLA server with the pack mounted, a free lane at y = -1.75 from x = 100 (EuroNcapTrack)
+python tools/carla_blueprints.py --pack path/to/MyPack     # before `carla-pack build`
+```
+
+It holds, under `vehicles.<blueprint id>`, the entry `data/carla-1.0-blueprints.json`
+has for one of CARLA's own vehicles: the bounding box, the physics control
+and each wheel's centre. mini-carla then gives the blueprint the attributes
+`MakeVehicleDefinition` gives it (`color` only with `RecommendedColors`,
+`driver_id` only with `SupportedDrivers`), and an actor of it that box, mass,
+powertrain, wheel positions and steering angles, and that physics control. A
+pack vehicle of a built-in id replaces the built-in one, as CARLA's
+`MergeCatalog` does. A vehicle without a measurement is not offered (a warning
+says so). CARLA's per-map catalogs (`Content/Config/<Map>/Vehicles.json`) are
+not read.
 
 ### The static background: a pack's point cloud map
 

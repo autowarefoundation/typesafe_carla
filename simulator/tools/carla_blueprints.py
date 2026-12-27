@@ -10,11 +10,24 @@ bounds; this checks it against a server). Other sections are kept.
 Spawns every vehicle.* and walker.pedestrian.* blueprint (and prop) once (synchronous
 mode, 0.05 s), on the map loaded (it needs a free straight road along x
 at y = -1.75 from x = 100 for 400 m: EuroNcapTrack's westbound lane).
+
+With --pack PACK_DIR, measures only the vehicles of that content pack's
+catalogs (Content/Config/VehicleParameters.json, Vehicles.json) on a server
+that has it mounted, and writes them to PACK_DIR/Content/Config/
+VehicleMeasurements.json, which mini-carla reads for the pack's vehicles
+(src/content.rs). Put it in the pack's source before `carla-pack build`, so
+the built pack carries it (Content/Config is staged as loose files).
+
+    python tools/carla_blueprints.py --pack Plugins/Packs/MyPack [--port 2000]
 """
 import argparse
 import json
+import os
 
-import typesafe_carla.carla as carla
+try:
+    import typesafe_carla.carla as carla
+except ImportError:  # CARLA's own client measures the same
+    import carla
 
 # rpc::VehiclePhysicsControl / WheelPhysicsControl fields (CARLA 1.0); a
 # wheel's location, old_location and velocity depend on where it is, and are
@@ -52,7 +65,10 @@ def main():
     ap.add_argument("--port", type=int, default=2000)
     ap.add_argument("-o", "--out", default="data/carla-1.0-blueprints.json")
     ap.add_argument("--props", action="store_true", help="also measure the static.prop.* boxes")
+    ap.add_argument("--pack", help="measure only this content pack's vehicles, into its VehicleMeasurements.json")
     args = ap.parse_args()
+    if args.pack:
+        return measure_pack(args)
     try:
         with open(args.out) as f:
             old = json.load(f)
@@ -70,29 +86,8 @@ def main():
     out = {**old, "carla": client.get_server_version(), "vehicles": {}, "walkers": {}}
     x = 100.0
     for bp in sorted(lib.filter("vehicle.*"), key=lambda b: b.id):
-        start = carla.Transform(carla.Location(x=x, y=-1.75, z=1.0), carla.Rotation(yaw=180.0))
+        out["vehicles"][bp.id] = measure_vehicle(world, bp, x)
         x += 15.0
-        actor = world.spawn_actor(bp, start)
-        for _ in range(5):
-            world.tick()
-        pc = actor.get_physics_control()
-        here = actor.get_transform().location
-        entry = {k: plain(getattr(pc, k)) for k in VEHICLE}
-        entry["wheels"] = []
-        for wheel in pc.wheels:
-            w = {k: plain(getattr(wheel, k)) for k in WHEEL}
-            # The wheel centre in the actor's frame, m (CARLA 1.0 reports
-            # wheel locations in world metres; the actor heads -x).
-            w["offset_x"] = round(here.x - wheel.location.x, 3)
-            w["offset_y"] = round(here.y - wheel.location.y, 3)
-            w["offset_z"] = round(wheel.location.z - here.z, 3)
-            entry["wheels"].append(w)
-        bb = actor.bounding_box
-        entry["extent"] = [round(bb.extent.x, 3), round(bb.extent.y, 3), round(bb.extent.z, 3)]
-        entry["centre"] = [round(bb.location.x, 3), round(bb.location.y, 3), round(bb.location.z, 3)]
-        out["vehicles"][bp.id] = entry
-        actor.destroy()
-        world.tick()
     for bp in sorted(lib.filter("walker.pedestrian.*"), key=lambda b: b.id):
         actor = world.spawn_actor(bp, carla.Transform(carla.Location(x=x, y=-12.0, z=1.2)))
         x += 3.0
@@ -124,6 +119,76 @@ def main():
         json.dump(out, f, indent=1, sort_keys=True)
         f.write("\n")
     print(f"{len(out['vehicles'])} vehicles, {len(out['walkers'])} walkers -> {args.out}")
+
+
+def measure_vehicle(world, bp, x):
+    """What CARLA reports for one vehicle: its physics control, each wheel's
+    centre in the actor's frame and its bounding box (m)."""
+    start = carla.Transform(carla.Location(x=x, y=-1.75, z=1.0), carla.Rotation(yaw=180.0))
+    actor = world.spawn_actor(bp, start)
+    for _ in range(5):
+        world.tick()
+    pc = actor.get_physics_control()
+    here = actor.get_transform().location
+    entry = {k: plain(getattr(pc, k)) for k in VEHICLE}
+    entry["wheels"] = []
+    for wheel in pc.wheels:
+        w = {k: plain(getattr(wheel, k)) for k in WHEEL}
+        # The wheel centre in the actor's frame, m (CARLA 1.0 reports
+        # wheel locations in world metres; the actor heads -x).
+        w["offset_x"] = round(here.x - wheel.location.x, 3)
+        w["offset_y"] = round(here.y - wheel.location.y, 3)
+        w["offset_z"] = round(wheel.location.z - here.z, 3)
+        entry["wheels"].append(w)
+    bb = actor.bounding_box
+    entry["extent"] = [round(bb.extent.x, 3), round(bb.extent.y, 3), round(bb.extent.z, 3)]
+    entry["centre"] = [round(bb.location.x, 3), round(bb.location.y, 3), round(bb.location.z, 3)]
+    actor.destroy()
+    world.tick()
+    return entry
+
+
+def pack_vehicle_ids(pack):
+    """The blueprint ids of a pack's vehicle catalogs, as CARLA makes them."""
+    ids = []
+    for name in ("VehicleParameters.json", "Vehicles.json"):
+        path = os.path.join(pack, "Content", "Config", name)
+        if not os.path.isfile(path):
+            continue
+        with open(path) as f:
+            for v in json.load(f).get("Vehicles", []):
+                ids.append(f"vehicle.{v.get('Make', '')}.{v.get('Model', '')}".lower())
+    return sorted(set(ids))
+
+
+def measure_pack(args):
+    ids = pack_vehicle_ids(args.pack)
+    if not ids:
+        raise SystemExit(f"{args.pack}: no vehicle catalog in Content/Config")
+    client = carla.Client("127.0.0.1", args.port)
+    client.set_timeout(120)
+    world = client.get_world()
+    lib = world.get_blueprint_library()
+    missing = [i for i in ids if not lib.filter(i)]
+    if missing:
+        raise SystemExit(f"the server has no {', '.join(missing)}: is the pack mounted?")
+    settings = world.get_settings()
+    settings.synchronous_mode = True
+    settings.fixed_delta_seconds = 0.05
+    world.apply_settings(settings)
+    world.tick()
+    out = {"carla": client.get_server_version(), "tool": "tools/carla_blueprints.py --pack", "vehicles": {}}
+    x = 100.0
+    for i in ids:
+        out["vehicles"][i] = measure_vehicle(world, lib.find(i), x)
+        x += 15.0
+    settings.synchronous_mode = False
+    world.apply_settings(settings)
+    path = os.path.join(args.pack, "Content", "Config", "VehicleMeasurements.json")
+    with open(path, "w") as f:
+        json.dump(out, f, indent=1, sort_keys=True)
+        f.write("\n")
+    print(f"{len(ids)} vehicles -> {path}")
 
 
 if __name__ == "__main__":
