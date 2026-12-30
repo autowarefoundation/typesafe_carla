@@ -471,7 +471,12 @@ impl Recorder {
         });
         if !self.scene_lights.is_empty() {
             // CarlaRecorderLightScene: id, intensity, FLinearColor, on, and
-            // ELightType (the light group less one: Vehicle is 0).
+            // the light's ELightType, written as the rpc::LightState group
+            // (None 0, Vehicle 1, Street 2, Building 3, Other 4). That
+            // assumes CarlaLight.h's ELightType starts with `Null = 0` and
+            // UCarlaLight casts it to the group directly, as remembered of
+            // CARLA's source; not confirmed here (no CARLA source offline).
+            // The queries do not read the byte.
             records(&mut b, SCENE_LIGHT, &self.scene_lights, |b, l| {
                 put_i32(b, l.id as i32);
                 put_f32(b, l.intensity);
@@ -480,7 +485,7 @@ impl Recorder {
                 }
                 put_f32(b, 1.0);
                 put_bool(b, l.on);
-                b.push(l.group.saturating_sub(1));
+                b.push(l.group);
             });
         }
         records(&mut b, ANIM_VEHICLE_WHEELS, &vehicles, |b, (id, v)| {

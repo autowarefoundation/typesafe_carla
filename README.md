@@ -410,10 +410,11 @@ written in Rust, without rendering (in the spirit of Autoware's
 boxes driven kinematically on the OpenDRIVE road surface, the Traffic
 Manager (vehicle lights included), traffic lights, street lights and the
 day/night cycle (the light manager), walkers and the
-collision/obstacle/GNSS/IMU sensors work; cameras, LiDAR and radar are refused at spawn time. It loads CARLA's
-towns (their OpenDRIVE, downloaded once from CARLA's content repository) and
-the maps of CARLA content packs (`--packs-dir`, `client.mount_content_pack`),
-besides any `.xodr` file ([Maps](simulator/README.md#maps)).
+collision/obstacle/GNSS/IMU sensors work; cameras, LiDAR and radar are
+refused at spawn time. It loads CARLA's towns (their OpenDRIVE, downloaded
+once from CARLA's content repository) and the maps of CARLA content packs
+(`--packs-dir`, `client.mount_content_pack`), besides any `.xodr` file
+([Maps](simulator/README.md#maps)).
 
 ```sh
 cmake -S . -B build-carla -DTSC_CARLA_GIT_REF=ue58-dev && cmake --build build-carla -j

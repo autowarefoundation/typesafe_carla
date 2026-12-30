@@ -16,6 +16,16 @@
 //! client of one address shares a key): a client's change sets the flag of
 //! every other key (none with `discard_client`), a query clears the querying
 //! key's, and the snapshot reports an update pending while any is set.
+//! A key whose flag stays set for [`STALE_CLIENT_FRAMES`] frames is dropped:
+//! a live LibCarla client queries at the first snapshot that has the flag, so
+//! such a key is a client that has gone (or an address no one uses any
+//! more), which would otherwise keep every other client re-querying every
+//! tick. A client that comes back is a key again at its next query.
+//!
+//! Loading a map (`load_world`, `reload_world`) starts afresh, as CARLA's
+//! level does with its own subsystem and weather actor: the new map's lights,
+//! no client keys (LibCarla's light manager queries the new episode's lights
+//! when it moves to it) and the day/night cycle on, whatever it was before.
 //!
 //! The day/night cycle (on by default, `update_day_night_cycle`): street and
 //! building lights switch on when the sun goes below the horizon (sun
@@ -23,6 +33,9 @@
 //! Lights a client switched stay as they are until the next such change.
 //! Turning the cycle off stops the switching; turned back on, the next
 //! weather that is set brings the lights in line with the sun.
+
+/// Frames a client key may keep an update pending before it is dropped.
+pub const STALE_CLIENT_FRAMES: u64 = 100;
 
 use crate::msg::*;
 use crate::odr::Lamp;
@@ -99,8 +112,11 @@ pub fn is_night(sun_altitude_angle: f32) -> bool {
 #[derive(Clone, Debug)]
 pub struct Lights {
     pub lights: BTreeMap<u32, SceneLight>,
-    /// Per client key: whether it has an update to fetch.
-    clients: HashMap<String, bool>,
+    /// Per client key: the frame since which it has had an update to
+    /// fetch, if it has one.
+    clients: HashMap<String, Option<u64>>,
+    /// The current frame (`tick`).
+    frame: u64,
     pub day_night_cycle: bool,
     /// Night as the cycle last switched the lights for it.
     pub night: bool,
@@ -111,6 +127,7 @@ impl Default for Lights {
         Lights {
             lights: BTreeMap::new(),
             clients: HashMap::new(),
+            frame: 0,
             day_night_cycle: true,
             night: false,
         }
@@ -119,11 +136,13 @@ impl Default for Lights {
 
 impl Lights {
     /// The lights of a map that was just loaded, ids from 1 in the map's
-    /// order, on at night (`sun_altitude_angle`) while the cycle is on.
-    /// Clients that knew the previous map's lights have an update pending.
+    /// order, on at night (`sun_altitude_angle`): a fresh level's, with the
+    /// day/night cycle on and no client keys.
     pub fn load(&mut self, lamps: &[Lamp], sun_altitude_angle: f32) {
+        self.day_night_cycle = true;
+        self.clients.clear();
         self.night = is_night(sun_altitude_angle);
-        let on = self.day_night_cycle && self.night;
+        let on = self.night;
         self.lights = lamps
             .iter()
             .enumerate()
@@ -146,13 +165,12 @@ impl Lights {
                 (id, light)
             })
             .collect();
-        self.mark_dirty(None);
     }
 
     /// `UCarlaLightSubsystem::GetLights`: every light but the vehicles',
     /// and `client` up to date.
     pub fn query(&mut self, client: &str) -> Vec<SceneLight> {
-        self.clients.insert(client.to_string(), false);
+        self.clients.insert(client.to_string(), None);
         self.lights
             .values()
             .filter(|l| l.group != GROUP_VEHICLE)
@@ -218,14 +236,23 @@ impl Lights {
 
     /// Whether some client has an update to fetch (`PendingLightUpdate`).
     pub fn update_pending(&self) -> bool {
-        self.clients.values().any(|dirty| *dirty)
+        self.clients.values().any(|since| since.is_some())
+    }
+
+    /// A new frame: keys that have kept an update pending for
+    /// [`STALE_CLIENT_FRAMES`] are dropped.
+    pub fn tick(&mut self, frame: u64) {
+        self.frame = frame;
+        self.clients
+            .retain(|_, since| since.is_none_or(|f| frame.saturating_sub(f) < STALE_CLIENT_FRAMES));
     }
 
     /// Every client key but `except` has an update pending.
     fn mark_dirty(&mut self, except: Option<&str>) {
-        for (k, dirty) in self.clients.iter_mut() {
-            if Some(k.as_str()) != except {
-                *dirty = true;
+        let frame = self.frame;
+        for (k, since) in self.clients.iter_mut() {
+            if Some(k.as_str()) != except && since.is_none() {
+                *since = Some(frame);
             }
         }
     }
@@ -295,10 +322,76 @@ mod tests {
         let mut l = Lights::default();
         l.load(&lamps(), -5.0);
         assert!(l.lights.values().all(|x| x.on));
-        let mut off = Lights::default();
-        off.set_day_night_cycle(false);
-        off.load(&lamps(), -5.0);
-        assert!(off.lights.values().all(|x| !x.on));
+    }
+
+    /// A loaded map is a fresh CARLA level: the cycle is on again, whatever
+    /// a client made of it on the previous map.
+    #[test]
+    fn loading_a_map_turns_the_cycle_back_on() {
+        let fresh = {
+            let mut l = Lights::default();
+            l.load(&lamps(), -5.0);
+            l
+        };
+        let mut l = Lights::default();
+        l.load(&lamps(), 45.0);
+        l.set_day_night_cycle(false);
+        l.load(&lamps(), -5.0);
+        assert!(l.day_night_cycle);
+        assert_eq!(l.lights, fresh.lights);
+        assert_eq!(l.night, fresh.night);
+
+        // Off, a new map by day, then night falls: the lights come on.
+        l.set_day_night_cycle(false);
+        l.load(&lamps(), 45.0);
+        assert!(l.lights.values().all(|x| !x.on));
+        assert_eq!(l.weather_changed(-20.0).len(), 2);
+        assert!(l.lights.values().all(|x| x.on));
+    }
+
+    #[test]
+    fn loading_a_map_forgets_the_clients() {
+        let mut l = Lights::default();
+        l.load(&lamps(), 45.0);
+        l.query("a");
+        l.query("b");
+        let s = SceneLight {
+            on: true,
+            ..l.lights[&1]
+        };
+        l.update("a", &[s], false);
+        assert!(l.update_pending());
+        l.load(&lamps(), 45.0);
+        assert!(!l.update_pending());
+        // A key the new map has not seen is not told.
+        l.weather_changed(-10.0);
+        assert!(!l.update_pending());
+        l.query("a");
+        l.weather_changed(10.0);
+        assert!(l.update_pending());
+    }
+
+    /// A key that never comes back for its update stops holding the flag up.
+    #[test]
+    fn a_client_that_has_gone_is_dropped() {
+        let mut l = Lights::default();
+        l.load(&lamps(), 45.0);
+        l.tick(1);
+        l.query("gone");
+        l.query("live");
+        l.weather_changed(-10.0);
+        assert!(l.update_pending());
+        for frame in 2..(1 + STALE_CLIENT_FRAMES) {
+            l.tick(frame);
+            l.query("live");
+            assert!(l.update_pending(), "frame {frame}");
+        }
+        l.tick(1 + STALE_CLIENT_FRAMES);
+        assert!(!l.update_pending());
+        // It is a key again once it queries.
+        l.query("gone");
+        l.weather_changed(10.0);
+        assert!(l.update_pending());
     }
 
     #[test]

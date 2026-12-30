@@ -542,7 +542,8 @@ impl OpenDrive {
     /// `building` objects, and, on a map without street lamps, a lamp every
     /// [`LAMP_SPACING`] metres along both outer edges of each road outside
     /// junctions, [`LAMP_SETBACK`] metres beyond its outermost lane and
-    /// [`LAMP_HEIGHT`] metres up. CARLA's towns place their lamps in the
+    /// [`LAMP_HEIGHT`] metres up, leaving out any that would stand over a
+    /// driving lane (of another road). CARLA's towns place their lamps in the
     /// level, not in the OpenDRIVE, so the placement is mini-carla's own; it
     /// is deterministic (the network's order).
     pub fn lamps(&self) -> Vec<Lamp> {
@@ -575,7 +576,21 @@ impl OpenDrive {
         out
     }
 
-    /// Lamps along the outer edges of the roads outside junctions (`lamps`).
+    /// Whether `p` (the network's frame) is on a driving lane: within the
+    /// width of the driving lane whose centerline is nearest, along it.
+    fn over_driving_lane(&self, p: Point) -> bool {
+        let Some((id, proj)) = self.net.nearest_lane(p) else {
+            return false;
+        };
+        let Some(lane) = self.net.lane(id) else {
+            return false;
+        };
+        let len = lane.center.length();
+        proj.s > 0.0 && proj.s < len && proj.offset.abs() <= 0.5 * lane.width_at(proj.s)
+    }
+
+    /// Lamps along the outer edges of the roads outside junctions (`lamps`),
+    /// but none over a driving lane.
     fn road_lamps(&self) -> Vec<Lamp> {
         // The outermost lane of each side of each lane section.
         let mut outer: std::collections::BTreeMap<(usize, usize, bool), (i32, usize)> =
@@ -614,7 +629,13 @@ impl OpenDrive {
                 let side = if left { 1.0 } else { -1.0 };
                 let o = side * (0.5 * lane.width_at(s) + LAMP_SETBACK);
                 let p = sample.point;
-                let (x, y, z) = from_odr(Point::new(p.x + nx * o, p.y + ny * o, p.z));
+                let at = Point::new(p.x + nx * o, p.y + ny * o, p.z);
+                // Another road's lane may run there (a road beside this
+                // one, a carriageway of its own): no lamp over traffic.
+                if self.over_driving_lane(at) {
+                    continue;
+                }
+                let (x, y, z) = from_odr(at);
                 out.push(Lamp {
                     position: (x, y, z + LAMP_HEIGHT),
                     building: false,
@@ -757,6 +778,33 @@ mod tests {
             );
         }
         assert_eq!(od.lamps(), lamps, "deterministic");
+    }
+
+    /// A road right beside another: no lamp of one over the other's lane.
+    #[test]
+    fn no_lamp_over_a_neighbouring_roads_lane() {
+        let beside = r#"<road id="2" length="100" junction="-1">
+ <planView><geometry s="0" x="0" y="-8" hdg="0" length="100"><line/></geometry></planView>
+ <lanes><laneSection s="0"><left><lane id="1" type="driving"><width sOffset="0" a="3.5" b="0" c="0" d="0"/></lane></left>
+ <center><lane id="0" type="none"/></center></laneSection></lanes>
+</road></OpenDRIVE>"#;
+        let xml = XODR.replace("</OpenDRIVE>", beside);
+        let od = OpenDrive::parse(&xml).unwrap();
+        let lamps = od.lamps();
+        assert!(!lamps.is_empty());
+        for l in &lamps {
+            let (x, y, z) = l.position;
+            let on_lane = od
+                .locate(x, y, z - LAMP_HEIGHT)
+                .is_some_and(|p| p.dist < 1e-3);
+            assert!(!on_lane, "{l:?} stands over a driving lane");
+        }
+        // Road 1's right edge (CARLA y = 6, inside road 2's lane) has no
+        // lamp on the straight; road 2's outer edge (y = 4) has.
+        assert!(!lamps
+            .iter()
+            .any(|l| l.position.0 < 50.0 && (l.position.1 - 6.0).abs() < 1e-3));
+        assert!(lamps.iter().any(|l| (l.position.1 - 4.0).abs() < 1e-3));
     }
 
     #[test]

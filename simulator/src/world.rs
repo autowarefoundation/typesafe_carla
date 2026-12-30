@@ -1747,6 +1747,7 @@ impl World {
         self.last_dt = dt;
         self.last_tick = Instant::now();
         self.frame += 1;
+        self.lights.tick(self.frame);
         self.elapsed += dt;
         let dtf = dt as f32;
         self.update_lights(dtf);

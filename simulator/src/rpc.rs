@@ -1649,6 +1649,29 @@ mod tests {
         assert!(query_lights(&mut w, client).iter().all(|l| l.on));
     }
 
+    /// The cycle a client turned off is on again in a newly loaded world, as
+    /// in a fresh CARLA level.
+    #[test]
+    fn load_world_turns_the_day_night_cycle_back_on() {
+        let mut w = world();
+        let client = "localhost:2000";
+        let n = query_lights(&mut w, client).len();
+        handle(&mut w, "update_day_night_cycle", &[s(client), b(false)]).unwrap();
+        handle(&mut w, "load_new_episode", &[s("GridTown"), b(true)]).unwrap();
+        set_sun(&mut w, -20.0);
+        let lights = query_lights(&mut w, client);
+        assert_eq!(lights.len(), n);
+        assert_eq!(lights.iter().filter(|l| l.on).count(), n);
+
+        // Off, and the world loaded at night: as a fresh night load.
+        let fresh = query_lights(&mut w, client);
+        handle(&mut w, "update_day_night_cycle", &[s(client), b(false)]).unwrap();
+        handle(&mut w, "load_new_episode", &[s("GridTown"), b(true)]).unwrap();
+        assert_eq!(query_lights(&mut w, client), fresh);
+        set_sun(&mut w, 20.0);
+        assert!(query_lights(&mut w, client).iter().all(|l| !l.on));
+    }
+
     #[test]
     fn a_client_changes_a_light() {
         let mut w = world();

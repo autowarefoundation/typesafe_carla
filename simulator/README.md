@@ -335,7 +335,9 @@ the map:
 - on a map without street lamps (CARLA's towns place theirs in the level,
   not in the OpenDRIVE, and GridTown has none), mini-carla's own: a lamp
   every 30 m along both outer edges of each road outside junctions, 0.5 m
-  beyond its outermost lane and 6 m up (GridTown: 72).
+  beyond its outermost lane and 6 m up, leaving out any that would stand
+  over another road's driving lane (GridTown: 72; nishishinjuku: 371;
+  Town05: 269).
 
 Ids run from 1 in the map's order, so a map has the same lights every time.
 Colours and intensities are mini-carla's (street lamps warm white,
@@ -344,15 +346,25 @@ colour, intensity, group; not the location) are kept and recorded, and the
 other clients are told as CARLA tells them: the world snapshot carries
 `PendingLightUpdate` until each client key (LibCarla sends the address it
 connected to) has read the lights again; with `discard_client` nobody is
-told. Vehicle-group lights are left out of the query.
+told. A key that has not come back for its update in 100 frames is
+forgotten (a client that has gone), so it does not keep every other client
+re-reading the lights each tick; it is a key again at its next read.
+Vehicle-group lights are left out of the query.
 
 **The day/night cycle** is on by default, as on CARLA: when the weather is
 set and the sun goes below the horizon (`sun_altitude_angle < 0`), every
 street and building light switches on; when it comes back up, off. A map
 loaded at night starts with them on. Lights a client switched stay as they
-are until the next sunset or sunrise. `light_manager.set_day_night_cycle(False)`
-stops the switching; turned back on, the next weather set brings the lights
-in line with the sun. CARLA does this in its weather blueprint, which is not
+are until the next sunset or sunrise.
+`light_manager.set_day_night_cycle(False)` stops the switching; turned back
+on, the next weather set brings the lights in line with the sun.
+
+Loading a world (`load_world`, `reload_world`) starts it afresh, as a new
+CARLA level does with its own weather actor and light subsystem: the cycle
+is on again, whatever a client set on the previous map, the new map's lights
+are on if the current weather is night and off otherwise, and no client keys
+are kept (a client's light manager reads the new world's lights when it
+moves to it). CARLA does this in its weather blueprint, which is not
 in LibCarla; the rule here is the one CARLA's documentation gives ("night
 mode" below the horizon).
 
