@@ -16,7 +16,8 @@ version, runs the executable and starts a simulator from the launcher.
 `pair` then installs the two wheels together and checks that they talk to
 each other (`tools/check_mini_carla_pair.py`: mini-carla started with its
 defaults, which follow ue58-dev, and typesafe-carla's ue58-dev client
-through a run's calls); nothing is published unless it passes, and
+through a run's calls, the light manager's street lights and the Traffic
+Manager's vehicle lights at night included); nothing is published unless it passes, and
 `verify-published` checks it again with both installed from the index.
 
 Both are built for Linux x86_64 and aarch64, each natively on its own runner

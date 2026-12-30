@@ -3,6 +3,7 @@
 //! names LibCarla's `client::detail::Client` calls. Every call's first
 //! parameter is `carla::rpc::Metadata` (`[is_async]`).
 
+use crate::lights::SceneLight;
 use crate::msg::*;
 use crate::stream::Streams;
 use crate::world::*;
@@ -841,9 +842,7 @@ pub fn handle(w: &mut World, method: &str, args: &[Value]) -> Result<Value, Stri
         }
         "get_weather_parameters" => ok(w.weather.to_value()),
         "set_weather_parameters" => {
-            w.weather = Weather::from_value(arg(args, 0)?)?;
-            let weather = w.weather.clone();
-            w.record(|r, _| r.weather(&weather));
+            w.set_weather(Weather::from_value(arg(args, 0)?)?);
             void()
         }
         "is_weather_enabled" => ok(true),
@@ -1151,11 +1150,37 @@ pub fn handle(w: &mut World, method: &str, args: &[Value]) -> Result<Value, Stri
                     .collect(),
             ))
         }
-        "query_lights_state" => ok(Value::Array(vec![])),
+        // The light manager (`lights.rs`): the client key first, LibCarla's
+        // endpoint string.
+        "query_lights_state" => {
+            let client = as_str(arg(args, 0)?)?;
+            ok(Value::Array(
+                w.lights
+                    .query(&client)
+                    .iter()
+                    .map(|l| l.to_value())
+                    .collect(),
+            ))
+        }
+        "update_lights_state" => {
+            let client = as_str(arg(args, 0)?)?;
+            let states = arr(arg(args, 1)?, 0)?
+                .iter()
+                .map(SceneLight::from_value)
+                .collect::<Result<Vec<_>, _>>()?;
+            let discard = match args.get(2) {
+                Some(v) => as_bool(v)?,
+                None => false,
+            };
+            w.update_scene_lights(&client, &states, discard);
+            void()
+        }
+        "update_day_night_cycle" => {
+            w.lights.set_day_night_cycle(as_bool(arg(args, 1)?)?);
+            void()
+        }
         "get_content_packs" => ok(Value::Array(w.packs.iter().map(|p| p.to_value()).collect())),
         "enable_environment_objects"
-        | "update_lights_state"
-        | "update_day_night_cycle"
         | "draw_debug_shape"
         | "clear_debug_shape"
         | "clear_debug_string" => void(),
@@ -1551,6 +1576,140 @@ mod tests {
         .unwrap();
         let inner = arr(&arr(&r, 1).unwrap()[0], 2).unwrap();
         assert_eq!(as_u64(&inner[0]).unwrap(), 0);
+    }
+
+    /// `Response<T>`'s value: `[[1, value]]`.
+    fn value_of(r: &Value) -> Value {
+        let inner = arr(&arr(r, 1).unwrap()[0], 2).unwrap();
+        assert_eq!(as_u64(&inner[0]).unwrap(), 1, "{r}");
+        inner[1].clone()
+    }
+
+    fn query_lights(w: &mut World, client: &str) -> Vec<SceneLight> {
+        let r = handle(w, "query_lights_state", &[s(client)]).unwrap();
+        arr(&value_of(&r), 0)
+            .unwrap()
+            .iter()
+            .map(|l| SceneLight::from_value(l).unwrap())
+            .collect()
+    }
+
+    fn set_sun(w: &mut World, altitude: f32) {
+        let mut weather = w.weather.clone();
+        weather.0[5] = altitude;
+        let r = handle(w, "set_weather_parameters", &[weather.to_value()]).unwrap();
+        assert_eq!(r, response_void_ok());
+    }
+
+    /// The snapshot's `SimulationState` byte (after the sensor header, the
+    /// episode id, the platform time, the delta and the map origin).
+    fn simulation_state(w: &World) -> u8 {
+        w.snapshot(0.05)[4 + 48 + 32]
+    }
+
+    #[test]
+    fn the_light_manager_sees_the_street_lights() {
+        let mut w = world();
+        let lights = query_lights(&mut w, "localhost:2000");
+        assert!(lights.len() > 20, "{}", lights.len());
+        assert!(lights
+            .iter()
+            .all(|l| l.group == crate::lights::GROUP_STREET && !l.on && l.intensity > 0.0));
+        let mut ids: Vec<u32> = lights.iter().map(|l| l.id).collect();
+        ids.dedup();
+        assert_eq!(ids.len(), lights.len());
+        // Every lamp stands off the driving lanes, above the road.
+        for l in &lights {
+            assert!(l.location.z > 4.0, "{l:?}");
+        }
+    }
+
+    #[test]
+    fn lights_switch_with_the_sun() {
+        let mut w = world();
+        let client = "localhost:2000";
+        let n = query_lights(&mut w, client).len();
+        assert_eq!(simulation_state(&w) & 2, 0);
+        set_sun(&mut w, -15.0);
+        // The client is told, and reads them all on.
+        assert_eq!(simulation_state(&w) & 2, 2);
+        let night = query_lights(&mut w, client);
+        assert_eq!(night.len(), n);
+        assert!(night.iter().all(|l| l.on));
+        assert_eq!(simulation_state(&w) & 2, 0);
+        set_sun(&mut w, 30.0);
+        assert!(query_lights(&mut w, client).iter().all(|l| !l.on));
+        // update_day_night_cycle(false): the sun no longer switches them.
+        let r = handle(&mut w, "update_day_night_cycle", &[s(client), b(false)]).unwrap();
+        assert_eq!(r, response_void_ok());
+        set_sun(&mut w, -15.0);
+        assert!(query_lights(&mut w, client).iter().all(|l| !l.on));
+        handle(&mut w, "update_day_night_cycle", &[s(client), b(true)]).unwrap();
+        set_sun(&mut w, -20.0);
+        assert!(query_lights(&mut w, client).iter().all(|l| l.on));
+    }
+
+    #[test]
+    fn a_client_changes_a_light() {
+        let mut w = world();
+        let lights = query_lights(&mut w, "a:2000");
+        query_lights(&mut w, "b:2000");
+        let mut l = lights[0];
+        l.on = true;
+        l.intensity = 1234.0;
+        l.color = [255, 0, 0];
+        l.group = crate::lights::GROUP_BUILDING;
+        let r = handle(
+            &mut w,
+            "update_lights_state",
+            &[s("a:2000"), Value::Array(vec![l.to_value()]), b(false)],
+        )
+        .unwrap();
+        assert_eq!(r, response_void_ok());
+        // The other client is told; the sender is not.
+        assert_eq!(simulation_state(&w) & 2, 2);
+        let seen = query_lights(&mut w, "b:2000");
+        assert_eq!(seen.iter().find(|x| x.id == l.id), Some(&l));
+        assert_eq!(simulation_state(&w) & 2, 0);
+        // A light that does not exist changes nothing; a bad state is an error.
+        let mut ghost = l;
+        ghost.id = 999_999;
+        handle(
+            &mut w,
+            "update_lights_state",
+            &[s("a:2000"), Value::Array(vec![ghost.to_value()]), b(false)],
+        )
+        .unwrap();
+        assert!(handle(
+            &mut w,
+            "update_lights_state",
+            &[s("a:2000"), Value::Array(vec![u(3)]), b(false)],
+        )
+        .is_err());
+    }
+
+    /// What the Traffic Manager's VehicleLightStage uses: the weather, every
+    /// vehicle's light state, and SetVehicleLightState in a batch.
+    #[test]
+    fn vehicle_lights_as_the_traffic_manager_drives_them() {
+        let mut w = world();
+        let sp = w.spawn_points[0];
+        let id = w.spawn(desc_of("vehicle.lincoln.mkz"), sp, 0).unwrap() as u64;
+        let weather = value_of(&handle(&mut w, "get_weather_parameters", &[]).unwrap());
+        assert_eq!(arr(&weather, 14).unwrap().len(), 14);
+        let cmd = Value::Array(vec![Value::Array(vec![
+            u(18),
+            Value::Array(vec![u(id), u(0b11)]),
+        ])]);
+        let r = handle(&mut w, "apply_batch", &[Value::Array(vec![cmd]), b(false)]).unwrap();
+        let inner = arr(&arr(&arr(&r, 1).unwrap()[0], 1).unwrap()[0], 2).unwrap();
+        assert_eq!(as_u64(&inner[0]).unwrap(), 1, "{r}");
+        let states = value_of(&handle(&mut w, "get_vehicle_light_states", &[]).unwrap());
+        let pair = arr(&arr(&states, 1).unwrap()[0], 2).unwrap().clone();
+        assert_eq!(
+            (as_u64(&pair[0]).unwrap(), as_u64(&pair[1]).unwrap()),
+            (id, 3)
+        );
     }
 
     #[test]

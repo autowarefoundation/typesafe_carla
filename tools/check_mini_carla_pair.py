@@ -12,7 +12,9 @@ its own under a timeout (a client of another ref waits for a world it cannot
 read), goes through what a run does: the versions, the world and its
 settings, the map and its waypoints, the blueprints, spawning a vehicle and
 driving it, the world snapshot (actors, traffic lights), a sensor's stream,
-and destroying what it spawned.
+the lights (the light manager's street lights switching on at night, and the
+Traffic Manager turning a vehicle's lights on), and destroying what it
+spawned.
 
 ``--for-wheel`` picks the ref from the installed typesafe-carla: ue58-dev,
 mini-carla's default, when the wheel carries it; else the wheel's default
@@ -29,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 
@@ -86,6 +89,35 @@ def client(host: str, port: int) -> dict[str, object]:
     assert waypoint is not None, "no waypoint at the vehicle"
     geo = carla_map.transform_to_geolocation(after)
 
+    # The lights: the street lights the light manager reads switch on when
+    # the sun goes down (the day/night cycle), and the Traffic Manager's
+    # vehicle light update turns the vehicle's on.
+    light_manager = world.get_lightmanager()
+    street = light_manager.get_all_lights(carla.LightGroup.Street)
+    assert street, "the light manager has no street lights"
+    assert not light_manager.get_turned_on_lights(carla.LightGroup.Street), "street lights on at noon"
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        tm_port = s.getsockname()[1]
+    tm = c.get_trafficmanager(tm_port)
+    tm.set_synchronous_mode(True)
+    vehicle.set_autopilot(True, tm.get_port())
+    tm.update_vehicle_lights(vehicle, True)
+    weather = world.get_weather()
+    weather.sun_altitude_angle = -20.0
+    world.set_weather(weather)
+    for _ in range(10):
+        world.tick()
+    street_on = len(light_manager.get_turned_on_lights(carla.LightGroup.Street))
+    assert street_on == len(street), f"{street_on} of {len(street)} street lights on at night"
+    low_beam = int(carla.VehicleLightState.LowBeam) | int(carla.VehicleLightState.Position)
+    vehicle_lights = int(vehicle.get_light_state())
+    assert vehicle_lights & low_beam == low_beam, (
+        f"the Traffic Manager left the vehicle's lights at {vehicle_lights:#x} at night"
+    )
+    vehicle.set_autopilot(False, tm.get_port())
+    tm.set_synchronous_mode(False)
+
     gnss.stop()
     assert hits, "the GNSS sensor sent nothing in 40 ticks"
     for actor in (gnss, ego):
@@ -102,6 +134,8 @@ def client(host: str, port: int) -> dict[str, object]:
         "spawn_points": len(spawn_points),
         "vehicle_blueprints": len(vehicles),
         "traffic_lights": len(lights),
+        "street_lights": len(street),
+        "vehicle_lights_at_night": vehicle_lights,
         "moved_m": round(moved, 3),
         "speed_mps": round(speed, 3),
         "gnss_frames": len(hits),

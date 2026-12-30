@@ -13,7 +13,7 @@
 use crate::geo::{self, GeoReference};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use xodr::{LaneType, Point, RoadNetwork, RoadPosition, SpeedLimit};
+use xodr::{Extent, LaneType, ObjectType, Point, RoadNetwork, RoadPosition, Shape, SpeedLimit};
 
 fn to_odr(x: f64, y: f64, z: f64) -> Point {
     Point::new(x as f32, -y as f32, z as f32)
@@ -538,12 +538,175 @@ impl OpenDrive {
         out
     }
 
+    /// The map's scene lights (`lights.rs`): its `streetLamp` and
+    /// `building` objects, and, on a map without street lamps, a lamp every
+    /// [`LAMP_SPACING`] metres along both outer edges of each road outside
+    /// junctions, [`LAMP_SETBACK`] metres beyond its outermost lane and
+    /// [`LAMP_HEIGHT`] metres up. CARLA's towns place their lamps in the
+    /// level, not in the OpenDRIVE, so the placement is mini-carla's own; it
+    /// is deterministic (the network's order).
+    pub fn lamps(&self) -> Vec<Lamp> {
+        let mut out = Vec::new();
+        for o in self.net.objects() {
+            let building = match o.kind {
+                ObjectType::StreetLamp => false,
+                ObjectType::Building => true,
+                _ => continue,
+            };
+            let Some((base, height)) = object_anchor(&o.shape) else {
+                continue;
+            };
+            // A lamp's light at its top; a building's halfway up.
+            let up = match (building, height) {
+                (false, Some(h)) if h > 0.0 => h as f64,
+                (false, _) => LAMP_HEIGHT,
+                (true, Some(h)) if h > 0.0 => 0.5 * h as f64,
+                (true, _) => BUILDING_LIGHT_HEIGHT,
+            };
+            let (x, y, z) = from_odr(base);
+            out.push(Lamp {
+                position: (x, y, z + up),
+                building,
+            });
+        }
+        if !out.iter().any(|l| !l.building) {
+            out.extend(self.road_lamps());
+        }
+        out
+    }
+
+    /// Lamps along the outer edges of the roads outside junctions (`lamps`).
+    fn road_lamps(&self) -> Vec<Lamp> {
+        // The outermost lane of each side of each lane section.
+        let mut outer: std::collections::BTreeMap<(usize, usize, bool), (i32, usize)> =
+            std::collections::BTreeMap::new();
+        for lane in self.net.lanes() {
+            let Some(rl) = self.net.road_lane(lane.id) else {
+                continue;
+            };
+            if rl.od_id == 0 || self.net.road(rl.road).and_then(|r| r.junction()).is_some() {
+                continue;
+            }
+            let key = (rl.road.0, rl.section, rl.od_id > 0);
+            let e = outer.entry(key).or_insert((0, lane.id.0));
+            if rl.od_id.abs() > e.0 {
+                *e = (rl.od_id.abs(), lane.id.0);
+            }
+        }
+        let mut out = Vec::new();
+        for ((_, _, left), (_, id)) in outer {
+            let Some(lane) = self.net.lane(xodr::LaneId(id)) else {
+                continue;
+            };
+            let len = lane.center.length();
+            if len < LAMP_SPACING / 3.0 {
+                continue;
+            }
+            let n = (len / LAMP_SPACING).round().max(1.0) as usize;
+            for k in 0..n {
+                let s = len * (k as f32 + 0.5) / n as f32;
+                let sample = lane.sample_at(s);
+                let (hx, hy) = (sample.heading.x, sample.heading.y);
+                let norm = hx.hypot(hy).max(1e-6);
+                // The left normal of the reference line (+t), outwards for a
+                // lane left of it.
+                let (nx, ny) = (-hy / norm, hx / norm);
+                let side = if left { 1.0 } else { -1.0 };
+                let o = side * (0.5 * lane.width_at(s) + LAMP_SETBACK);
+                let p = sample.point;
+                let (x, y, z) = from_odr(Point::new(p.x + nx * o, p.y + ny * o, p.z));
+                out.push(Lamp {
+                    position: (x, y, z + LAMP_HEIGHT),
+                    building: false,
+                });
+            }
+        }
+        out
+    }
+
     /// How far ahead (m, along the lane's direction of travel) the vehicle at
     /// `pos` is from where `sig` takes effect on its lane, if it applies.
     /// Geolocation (latitude, longitude, altitude) of a CARLA point, as the
     /// GNSS sensor of the CARLA ref followed reads it (`geo`).
     pub fn geolocation(&self, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
         self.geo.geolocation(x, y, z)
+    }
+}
+
+/// A scene light of the map (`OpenDrive::lamps`): where its light is (CARLA
+/// frame) and whether it is a building's (else a street lamp).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lamp {
+    pub position: (f64, f64, f64),
+    pub building: bool,
+}
+
+/// Metres between two lamps along a road edge (`OpenDrive::lamps`).
+pub const LAMP_SPACING: f32 = 30.0;
+/// Metres beyond the outermost lane a road's lamps stand.
+pub const LAMP_SETBACK: f32 = 0.5;
+/// Height (m) of a street lamp's light over the road, when the map gives none.
+pub const LAMP_HEIGHT: f64 = 6.0;
+/// Height (m) of a building's light, when the map gives the building none.
+pub const BUILDING_LIGHT_HEIGHT: f64 = 3.0;
+
+/// An object's base point (the network's frame) and its height, if given.
+fn object_anchor(shape: &Shape) -> Option<(Point, Option<f32>)> {
+    let centroid = |pts: &[Point]| {
+        let n = pts.len().max(1) as f32;
+        let (x, y, z) = pts
+            .iter()
+            .fold((0.0, 0.0, 0.0), |(x, y, z), p| (x + p.x, y + p.y, z + p.z));
+        Point::new(x / n, y / n, z / n)
+    };
+    match shape {
+        Shape::Solid {
+            position, extent, ..
+        } => {
+            let h = match extent {
+                Some(Extent::Box { height, .. }) | Some(Extent::Cylinder { height, .. }) => {
+                    Some(*height)
+                }
+                _ => None,
+            };
+            Some((*position, h))
+        }
+        Shape::Outline { corners, .. } if !corners.is_empty() => {
+            let base: Vec<Point> = corners.iter().map(|c| c.base).collect();
+            let h = corners
+                .iter()
+                .map(|c| c.top.z - c.base.z)
+                .fold(0.0f32, f32::max);
+            Some((centroid(&base), Some(h)))
+        }
+        Shape::Sweep { sections, .. } if !sections.is_empty() => {
+            let base: Vec<Point> = sections
+                .iter()
+                .flat_map(|s| [s.left.base, s.right.base])
+                .collect();
+            let h = sections
+                .iter()
+                .map(|s| s.left.top.z - s.left.base.z)
+                .fold(0.0f32, f32::max);
+            Some((centroid(&base), Some(h)))
+        }
+        Shape::Skeleton { lines } => {
+            let pts: Vec<&xodr::SkeletonVertex> = lines.iter().flatten().collect();
+            let lowest = pts
+                .iter()
+                .map(|v| v.position.z)
+                .fold(f32::INFINITY, f32::min);
+            let highest = pts
+                .iter()
+                .map(|v| v.position.z)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let base = pts.iter().find(|v| v.ground).or(pts.first())?.position;
+            Some((
+                Point::new(base.x, base.y, lowest.min(base.z)),
+                Some(highest - lowest.min(base.z)),
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -571,6 +734,58 @@ mod tests {
  <right><lane id="-1" type="driving"><width sOffset="0" a="3.5" b="0" c="0" d="0"/></lane>
  <lane id="-2" type="sidewalk"><width sOffset="0" a="2" b="0" c="0" d="0"/></lane></right></laneSection></lanes>
 </road></OpenDRIVE>"#;
+
+    #[test]
+    fn lamps_line_the_outer_edges_of_a_road_without_any() {
+        let od = OpenDrive::parse(XODR).unwrap();
+        let lamps = od.lamps();
+        // 100 m of road, a lamp every 30 m on each side: 3 a side.
+        assert_eq!(lamps.len(), 6, "{lamps:?}");
+        assert!(lamps.iter().all(|l| !l.building));
+        // On the straight: the left side 3.5 + 0.5 m left of the reference
+        // line (CARLA y negative), the right side past the sidewalk.
+        let first: Vec<&Lamp> = lamps.iter().filter(|l| l.position.0 < 50.0).collect();
+        assert!(!first.is_empty());
+        for l in first {
+            let (x, y, z) = l.position;
+            let ground = 1.0 + 0.1 * x;
+            assert!((z - ground - LAMP_HEIGHT).abs() < 1e-2, "{:?}", l.position);
+            assert!(
+                (y + 4.0).abs() < 1e-3 || (y - 6.0).abs() < 1e-3,
+                "{:?}",
+                l.position
+            );
+        }
+        assert_eq!(od.lamps(), lamps, "deterministic");
+    }
+
+    #[test]
+    fn a_maps_street_lamps_and_buildings_are_its_lights() {
+        let xml = XODR.replace(
+            "</lanes>",
+            r#"</lanes><objects>
+             <object id="7" type="streetLamp" s="10" t="-6" zOffset="0" height="8" hdg="0"/>
+             <object id="8" type="building" s="40" t="20" zOffset="0" length="10" width="10" height="12" hdg="0"/>
+             </objects>"#,
+        );
+        let od = OpenDrive::parse(&xml).unwrap();
+        let lamps = od.lamps();
+        assert_eq!(lamps.len(), 2, "{lamps:?}");
+        let lamp = lamps.iter().find(|l| !l.building).unwrap();
+        let (x, y, z) = lamp.position;
+        assert!(
+            (x - 10.0).abs() < 1e-3 && (y - 6.0).abs() < 1e-3,
+            "{lamp:?}"
+        );
+        assert!((z - (2.0 + 8.0)).abs() < 1e-2, "{lamp:?}");
+        let building = lamps.iter().find(|l| l.building).unwrap();
+        let (x, y, z) = building.position;
+        assert!(
+            (x - 40.0).abs() < 1e-3 && (y + 20.0).abs() < 1e-3,
+            "{building:?}"
+        );
+        assert!((z - (5.0 + 6.0)).abs() < 1e-2, "{building:?}");
+    }
 
     #[test]
     fn locate_on_line() {

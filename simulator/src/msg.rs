@@ -502,6 +502,10 @@ impl Default for Weather {
 }
 
 impl Weather {
+    /// `sun_altitude_angle` (degrees above the horizon).
+    pub fn sun_altitude_angle(&self) -> f32 {
+        self.0.get(5).copied().unwrap_or(0.0)
+    }
     pub fn to_value(&self) -> Value {
         list(&self.0, |x| f(*x))
     }
