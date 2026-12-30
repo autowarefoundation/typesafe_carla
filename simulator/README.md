@@ -359,14 +359,15 @@ are until the next sunset or sunrise.
 `light_manager.set_day_night_cycle(False)` stops the switching; turned back
 on, the next weather set brings the lights in line with the sun.
 
-Loading a world (`load_world`, `reload_world`) starts it afresh, as a new
-CARLA level does with its own weather actor and light subsystem: the cycle
-is on again, whatever a client set on the previous map, the new map's lights
-are on if the current weather is night and off otherwise, and no client keys
-are kept (a client's light manager reads the new world's lights when it
+Loading a world (`load_world`, `reload_world`) starts the lights afresh, as
+a new CARLA level does with its own weather actor and light subsystem: the
+cycle is on again, whatever a client set on the previous map, the new map's
+lights are on if the current weather is night and off otherwise, and no
+client keys are kept (a client's light manager reads the new world's lights when it
 moves to it). CARLA does this in its weather blueprint, which is not
 in LibCarla; the rule here is the one CARLA's documentation gives ("night
-mode" below the horizon).
+mode" below the horizon). Unlike a new CARLA level, mini-carla keeps the
+weather across a load, so a map loaded after a night run starts at night.
 
 ## Recorder
 
