@@ -52,6 +52,16 @@ const CONTACT_DEPTH: f32 = 0.08;
 /// The same for a pedestrian, whose capsule lies well inside its box (0.18 m
 /// no contact yet, 0.33 m contact).
 const WALKER_CONTACT_DEPTH: f32 = 0.25;
+/// How deep (m) two boxes overlap before CARLA's collision shapes inside
+/// them touch: [`WALKER_CONTACT_DEPTH`] if one of them is a pedestrian,
+/// otherwise [`CONTACT_DEPTH`].
+fn contact_depth(walker: bool) -> f32 {
+    if walker {
+        WALKER_CONTACT_DEPTH
+    } else {
+        CONTACT_DEPTH
+    }
+}
 /// A prop whose top is no higher than this above a body's bottom (m) does
 /// not stop it: wheels roll over debris, a pedestrian steps over it (and
 /// there is no collision event, as Chaos's wheel sweeps report none).
@@ -485,10 +495,6 @@ impl Footprint {
             z: (c.z - ez - 0.1, c.z + ez + 0.1),
             r: (ex * ex + ey * ey).sqrt(),
         }
-    }
-
-    fn overlaps(&self, o: &Footprint) -> bool {
-        self.depth(o) >= 0.0
     }
 
     /// Whether the pair can touch at all: not two props, and not a body
@@ -1543,10 +1549,19 @@ impl World {
             actor.tf.rotation.pitch = 0.0;
             actor.tf.rotation.roll = 0.0;
             snap_to_ground(&self.map, &mut actor);
+            // CARLA spawns unless the new actor's collision shape (a vehicle's
+            // mesh, a pedestrian's capsule, both inside the box) would hit
+            // another's: as for a contact, boxes merely touching, or
+            // overlapping less than the shapes need to touch, do not refuse.
             let me = Footprint::of(&actor);
+            let walker = matches!(actor.kind, Kind::Walker(_));
             if let Some(other) = self.actors.values().find(|o| {
                 let other = Footprint::of(o);
-                o.is_solid() && o.collisions && other.can_touch(&me) && other.overlaps(&me)
+                o.is_solid()
+                    && o.collisions
+                    && other.can_touch(&me)
+                    && other.depth(&me)
+                        >= contact_depth(walker || matches!(o.kind, Kind::Walker(_)))
             }) {
                 return Err(format!(
                     "Spawn failed because of collision at spawn position (with actor {})",
@@ -1909,10 +1924,8 @@ impl World {
                 // the boxes overlap at all).
                 let needed = if self.contacts.contains(&pair) {
                     0.0
-                } else if walker.contains(&a.id) || walker.contains(&b.id) {
-                    WALKER_CONTACT_DEPTH
                 } else {
-                    CONTACT_DEPTH
+                    contact_depth(walker.contains(&a.id) || walker.contains(&b.id))
                 };
                 if a.depth(b) >= needed {
                     now.insert(pair);
@@ -2794,6 +2807,62 @@ mod tests {
             .unwrap_err()
             .contains("rendering"));
         assert!(w.spawn(desc("sensor.lidar.ray_cast"), sp, 0).is_err());
+    }
+
+    /// The spawn point `ahead` metres in front of `sp`, along its yaw.
+    fn ahead_of(sp: Transform, ahead: f32) -> Transform {
+        let (s, c) = sp.rotation.yaw.to_radians().sin_cos();
+        let mut t = sp;
+        t.location.x += ahead * c;
+        t.location.y += ahead * s;
+        t
+    }
+
+    /// How far ahead of `a` (m, origin to origin) a `b` facing the same way
+    /// stands with their boxes overlapping by `depth` (negative: apart).
+    fn in_line(w: &mut World, a: ActorId, b: &str, depth: f32) -> f32 {
+        let far = *w.spawn_points.last().unwrap();
+        let probe = w.spawn(desc(b), far, 0).unwrap();
+        let other = w.actors[&probe].bbox;
+        assert!(w.destroy(probe));
+        let car = w.actors[&a].bbox;
+        car.location.x + car.extent.x + other.extent.x - other.location.x - depth
+    }
+
+    #[test]
+    fn a_spawn_touching_another_box_is_not_refused() {
+        // CARLA refuses a spawn only where the collision shapes inside the
+        // boxes would hit, as deep as a contact needs (CONTACT_DEPTH,
+        // WALKER_CONTACT_DEPTH): a pedestrian standing just in front of a
+        // parked car, its box touching the car's, is spawned.
+        // The spawn point is on a slope: the car's pitch moves its box's
+        // centre along the road by a few centimetres.
+        const SLOPE: f32 = 0.05;
+        let mut w = world();
+        let sp = w.spawn_points[0];
+        let car = w.spawn(desc("vehicle.ue4.audi.tt"), sp, 0).unwrap();
+        let walker = "walker.pedestrian.0015";
+        let touching = in_line(&mut w, car, walker, 0.0);
+        let id = w.spawn(desc(walker), ahead_of(sp, touching), 0).unwrap();
+        assert!(w.destroy(id));
+        let shallow = in_line(&mut w, car, walker, WALKER_CONTACT_DEPTH - SLOPE);
+        let id = w.spawn(desc(walker), ahead_of(sp, shallow), 0).unwrap();
+        assert!(w.destroy(id));
+        let deep = in_line(&mut w, car, walker, WALKER_CONTACT_DEPTH + SLOPE);
+        assert!(w
+            .spawn(desc(walker), ahead_of(sp, deep), 0)
+            .unwrap_err()
+            .contains("collision"));
+        // Two vehicles: refused from CONTACT_DEPTH.
+        let other = "vehicle.ue4.audi.tt";
+        let shallow = in_line(&mut w, car, other, CONTACT_DEPTH - SLOPE);
+        let id = w.spawn(desc(other), ahead_of(sp, shallow), 0).unwrap();
+        assert!(w.destroy(id));
+        let deep = in_line(&mut w, car, other, CONTACT_DEPTH + SLOPE);
+        assert!(w
+            .spawn(desc(other), ahead_of(sp, deep), 0)
+            .unwrap_err()
+            .contains("collision"));
     }
 
     #[test]
