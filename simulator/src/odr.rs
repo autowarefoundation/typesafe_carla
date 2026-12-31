@@ -198,11 +198,23 @@ impl OpenDrive {
             .iter()
             .map(|p| (p.signal.0, p.od_id.clone()))
             .collect();
+        // Where each signal applies on each road: its own `s` on its road, and
+        // each `<signalReference>`'s on the reference's road.
+        let stations: HashMap<usize, Vec<(String, f64)>> = prov
+            .signals
+            .iter()
+            .map(|p| {
+                let own = std::iter::once((p.road_id.clone(), p.s));
+                let referred = p.references.iter().map(|r| (r.road_id.clone(), r.s));
+                (p.signal.0, own.chain(referred).collect())
+            })
+            .collect();
         let mut signals = Vec::new();
         for sig in od.net.signals() {
             let lanes: Vec<usize> = sig.lanes.iter().map(|l| l.0).collect();
             let group_key = od.group_key(&lanes, &ids.get(&sig.id.0).cloned().unwrap_or_default());
-            let approaches = od.approaches(&lanes, &sig.applies_at, boxes_by_direction);
+            let at = stations.get(&sig.id.0).map_or(&[][..], Vec::as_slice);
+            let approaches = od.approaches(&lanes, at, boxes_by_direction);
             signals.push(Signal {
                 id: ids
                     .get(&sig.id.0)
@@ -250,12 +262,19 @@ impl OpenDrive {
 
     /// A signal's trigger boxes on `lanes`, as CARLA places them
     /// (`UTrafficLightComponent::InitializeSign`,
-    /// `UStopSignComponent::InitializeSign`): on each lane at the signal's
-    /// road `s` -- or, for a signal in a junction, at the end of the one lane
-    /// leading into it, so that vehicles meet it before the junction --
-    /// moved `SIGNAL_BOX_BACK` along the reference line, back for
-    /// right-hand traffic (`BOXES_BY_DIRECTION`), within the lane's section.
-    fn approaches(&self, lanes: &[usize], points: &[Point], by_direction: bool) -> Vec<Approach> {
+    /// `UStopSignComponent::InitializeSign`): on each lane at the road `s`
+    /// the signal, or its `<signalReference>`, has on that lane's road
+    /// (`stations`) -- its `t`, and where its board stands, play no part --
+    /// or, for a signal in a junction, at the end of the one lane leading
+    /// into it, so that vehicles meet it before the junction -- moved
+    /// `SIGNAL_BOX_BACK` along the reference line, back for right-hand
+    /// traffic (`BOXES_BY_DIRECTION`), within the lane's section.
+    fn approaches(
+        &self,
+        lanes: &[usize],
+        stations: &[(String, f64)],
+        by_direction: bool,
+    ) -> Vec<Approach> {
         let mut out: Vec<Approach> = Vec::new();
         for &l in lanes {
             let (Some(lane), Some(rl)) = (
@@ -264,20 +283,13 @@ impl OpenDrive {
             ) else {
                 continue;
             };
-            // The signal's s on this lane's road (the point nearest the lane).
-            let Some(point) = points
-                .iter()
-                .map(|p| (p, lane.center.project(*p)))
-                .filter(|(_, pr)| pr.offset.abs() < 8.0)
-                .min_by(|a, b| a.1.offset.abs().total_cmp(&b.1.offset.abs()))
-                .map(|(p, _)| *p)
-            else {
+            let Some(road) = self.net.road(rl.road) else {
                 continue;
             };
-            let Some(at) = self.net.road_position_on(rl.road, point) else {
+            let Some(&(_, at)) = stations.iter().find(|(id, _)| id == road.od_id()) else {
                 continue;
             };
-            let (mut box_lane, mut s) = (lane, at.s);
+            let (mut box_lane, mut s) = (lane, at);
             if self.junction_of_lane(l).is_some() && lane.predecessors.len() == 1 {
                 let p = lane.predecessors[0].0;
                 if self.junction_of_lane(p).is_none() {
@@ -723,6 +735,20 @@ mod tests {
             let (x, y) = road1_at(43.0, 1.75);
             assert!((b.centre.0 - x).hypot(b.centre.1 - y) < 0.02);
         }
+    }
+
+    #[test]
+    fn a_trigger_box_is_at_the_signal_s_wherever_its_board_stands() {
+        // A head over the far side of a junction, or its post far off the
+        // road: CARLA puts the box on each `<validity>` lane at the signal's
+        // `s`, and reads nothing of its `t` (InitializeSign).
+        let near = light_box(&OpenDrive::parse_with(&with_light(40.0, -1, "RHT"), false).unwrap());
+        let far = OpenDrive::parse_with(
+            &with_light(40.0, -1, "RHT").replace("t=\"-3\"", "t=\"-39\""),
+            false,
+        )
+        .unwrap();
+        assert_eq!(light_box(&far), near);
     }
 
     #[test]
