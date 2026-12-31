@@ -19,7 +19,8 @@ vehicle model reduced to one axis ([Vehicle dynamics](#vehicle-dynamics)).
 | Vehicles | CARLA 1.0's powertrain and brakes per blueprint (torque curve, automatic gearbox, engine braking, brake torque, grip, drag) and a kinematic bicycle about the actor's origin ([Vehicle dynamics](#vehicle-dynamics)); `VehicleControl` and Ackermann control; lights, doors; `get_physics_control` returns CARLA 1.0's physics control of the blueprint (wheel `location`s in world metres, as CARLA 1.0 reports them). The blueprint library is CARLA 1.0's vehicles and pedestrians (`vehicle.mini.cooper`, `walker.pedestrian.0015` … `0052`), with the boxes CARLA reports; `--legacy-blueprints` adds the 0.9.x names |
 | Props | CARLA ue58-dev's 83 `static.prop.*` blueprints (cones, barriers, warning signs, bins, …) with CARLA's attributes and each mesh's own bounding box, read from CARLA's content; a prop stays where it is put and stops a body that runs into it ([Props](#props)) |
 | Crashes | Two bodies collide once their boxes overlap 0.08 m (a pedestrian 0.25 m), as CARLA 1.0 reports a collision once their meshes touch; they then go on as a perfectly inelastic crash leaves them (momentum kept) |
-| Traffic Manager | Works unchanged (it runs in the client): lane following, traffic lights, collision avoidance |
+| Traffic Manager | Works unchanged (it runs in the client): lane following, traffic lights, collision avoidance, and `update_vehicle_lights`, which the client computes from the weather and the vehicles' state ([Lights](#lights)) |
+| Lights | Vehicle lights (`set_light_state`, `get_light_state`, `get_vehicles_light_states`, `SetVehicleLightState` in a batch); street lights for the light manager (`world.get_lightmanager()`: state, colour, intensity, group, shared between clients), switched on and off with the sun by CARLA's day/night cycle ([Lights](#lights)) |
 | Walkers | `WalkerControl`, and server-side navigation for `controller.ai.walker` (start/go_to_location/set_max_speed/stop, random sidewalk destinations) |
 | Traffic lights | From the map's signals (`1000001`), grouped per junction, cycling green → yellow → all-red; set state/times, freeze, reset, group queries; a vehicle reports the light whose trigger box its bounding box overlaps (`is_at_traffic_light`). The box is CARLA's (`UTrafficLightComponent::InitializeSign`): 3 m long, half the lane wide, centred 3 m of reference-line `s` before the signal (before the end of the lane into the junction for a signal in it), held within the lane. On a left-hand-traffic road, CARLA 1.0 and ue5-dev step by the lane's sign, which puts the box at the stop line, and ue58-dev steps against travel: `--carla-ref` (default `$TYPESAFE_CARLA_CARLA_REF`, else `ue58-dev`) picks which |
 | Stop signs | From the map's signals (`206`), with CARLA's box (the traffic light's): a vehicle that enters it reads a red light (not at a traffic light) for 2 s, then green, so the Traffic Manager stops and goes on |
@@ -308,6 +309,66 @@ MINI_CARLA_RENDERING_SENSORS=warn mini-carla --sync --fixed-delta 0.05
 The Python launcher passes its environment on, so the variable works with
 `mini_carla.Simulator` too. G-buffers and textures are refused either way.
 
+## Lights
+
+**Vehicle lights.** A vehicle's `carla.VehicleLightState` flags are set and
+read as on CARLA (`set_light_state`, `get_light_state`,
+`world.get_vehicles_light_states()`, `carla.command.SetVehicleLightState` in
+`apply_batch`), and recorded. The Traffic Manager's
+`update_vehicle_lights(vehicle, True)` runs in the client, as on CARLA: each
+step it reads the weather (`sun_altitude_angle`, `precipitation`,
+`fog_density`) and every vehicle's light state, and sends
+`SetVehicleLightState` in its batch, so vehicles under it turn their position
+lights and low beams on at night. Nothing is rendered: a light is state, which
+`sensor.other.obstacle` and the static background (`occlusion.rs`) do not
+look at; they see as well at night as by day.
+
+**Street and building lights** (`src/lights.rs`) are what CARLA's
+`UCarlaLightSubsystem` serves the client's `carla.LightManager`
+(`query_lights_state`, `update_lights_state`, `update_day_night_cycle`):
+each light an id, a location, a group (`carla.LightGroup`), a colour, an
+intensity and on/off, in `carla::rpc::LightState`'s layout. They come from
+the map:
+
+- its OpenDRIVE `streetLamp` objects (`Street`, the light at the lamp's
+  height, 6 m without one) and `building` objects (`Building`, halfway up);
+- on a map without street lamps (CARLA's towns place theirs in the level,
+  not in the OpenDRIVE, and GridTown has none), mini-carla's own: a lamp
+  every 30 m along both outer edges of each road outside junctions, 0.5 m
+  beyond its outermost lane and 6 m up, leaving out any that would stand
+  over another road's driving lane (GridTown: 72; nishishinjuku: 371;
+  Town05: 269).
+
+Ids run from 1 in the map's order, so a map has the same lights every time.
+Colours and intensities are mini-carla's (street lamps warm white,
+`(255, 214, 170)`, 8000; building lights 2000). A client's changes (state,
+colour, intensity, group; not the location) are kept and recorded, and the
+other clients are told as CARLA tells them: the world snapshot carries
+`PendingLightUpdate` until each client key (LibCarla sends the address it
+connected to) has read the lights again; with `discard_client` nobody is
+told. A key that has not come back for its update in 100 frames is
+forgotten (a client that has gone), so it does not keep every other client
+re-reading the lights each tick; it is a key again at its next read.
+Vehicle-group lights are left out of the query.
+
+**The day/night cycle** is on by default, as on CARLA: when the weather is
+set and the sun goes below the horizon (`sun_altitude_angle < 0`), every
+street and building light switches on; when it comes back up, off. A map
+loaded at night starts with them on. Lights a client switched stay as they
+are until the next sunset or sunrise.
+`light_manager.set_day_night_cycle(False)` stops the switching; turned back
+on, the next weather set brings the lights in line with the sun.
+
+Loading a world (`load_world`, `reload_world`) starts the lights afresh, as
+a new CARLA level does with its own weather actor and light subsystem: the
+cycle is on again, whatever a client set on the previous map, the new map's
+lights are on if the current weather is night and off otherwise, and no
+client keys are kept (a client's light manager reads the new world's lights when it
+moves to it). CARLA does this in its weather blueprint, which is not
+in LibCarla; the rule here is the one CARLA's documentation gives ("night
+mode" below the horizon). Unlike a new CARLA level, mini-carla keeps the
+weather across a load, so a map loaded after a night run starts at night.
+
 ## Recorder
 
 `client.start_recorder(name, additional_data)` records the episode to a file
@@ -323,11 +384,11 @@ when the recording starts, with their blueprint attributes), destroyed and
 attached; the collisions a `sensor.other.collision` reports; door changes;
 the positions of vehicles, walkers, walker controllers and the spectator;
 traffic light states; vehicle controls, lights and wheels; walker speeds;
-bike speeds; the weather (when the recording starts and when set). With
+bike speeds; the weather (when the recording starts and when set); the
+street and building lights that changed ([Lights](#lights)). With
 `additional_data`, also velocities, bounding boxes, trigger boxes, traffic
-light times, the platform time and walker bones. Left out: scene lights
-(mini-carla has none) and the vehicles' physics control, whose record is a
-raw memory dump of LibCarla structs. Tyres report no rotation, as
+light times, the platform time and walker bones. Left out: the vehicles'
+physics control, whose record is a raw memory dump of LibCarla structs. Tyres report no rotation, as
 `get_wheel_pitch_angle` does.
 
 The three `show_recorder_*` queries are CARLA's (`CarlaRecorderQuery`),
@@ -354,6 +415,8 @@ destroyed, and a file ending in a frame's end prints its blank line twice.
 - `src/blueprints.rs` — the blueprint library (CARLA's boxes, physics
   control and props: `data/carla-1.0-blueprints.json`, written by
   `tools/carla_blueprints.py` and `tools/carla_props_from_content.py`).
+- `src/lights.rs` — the street and building lights the light manager
+  reads, and the day/night cycle ([Lights](#lights)).
 - `src/recorder.rs` — CARLA's recorder files and their queries.
 - `src/occlusion.rs` — the static background, from a content pack's Autoware
   point cloud map ([The static background](#the-static-background-a-packs-point-cloud-map)).

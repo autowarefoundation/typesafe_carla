@@ -1,6 +1,7 @@
 //! mini-carla's simulator as a library: the world (actors, kinematic vehicle
-//! and walker models, traffic lights), the OpenDRIVE reader and the CARLA
-//! blueprint library, without the server around them.
+//! and walker models, traffic lights, street and building lights), the
+//! OpenDRIVE reader and the CARLA blueprint library, without the server
+//! around them.
 //!
 //! The `mini-carla` executable (`src/main.rs`) serves this world over
 //! LibCarla's RPC and streaming protocols. Another host can drive it
@@ -26,6 +27,7 @@ pub mod clock;
 pub mod content;
 pub mod geo;
 pub mod gridmap;
+pub mod lights;
 pub mod msg;
 pub mod occlusion;
 pub mod odr;

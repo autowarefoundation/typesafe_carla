@@ -309,6 +309,8 @@ pub struct World {
     pub last_dt: f64,
     pub settings: EpisodeSettings,
     pub weather: Weather,
+    /// The street and building lights and the day/night cycle (`lights.rs`).
+    pub lights: crate::lights::Lights,
     pub imu_gravity: f32,
     pub map_name: String,
     pub map: OpenDrive,
@@ -808,6 +810,7 @@ impl World {
             last_dt: 0.05,
             settings: EpisodeSettings::default(),
             weather: Weather::default(),
+            lights: crate::lights::Lights::default(),
             imu_gravity: GRAVITY,
             map_name: String::new(),
             map: OpenDrive::default(),
@@ -873,6 +876,28 @@ impl World {
             }
             Err(_) => String::new(),
         }
+    }
+
+    /// `set_weather_parameters`: the weather, recorded, and the day/night
+    /// cycle's street and building lights switched for it (`lights.rs`).
+    pub fn set_weather(&mut self, weather: Weather) {
+        self.weather = weather;
+        let weather = self.weather.clone();
+        self.record(|r, _| r.weather(&weather));
+        let changed = self.lights.weather_changed(weather.sun_altitude_angle());
+        self.record(|r, _| changed.iter().for_each(|l| r.scene_light(l)));
+    }
+
+    /// `update_lights_state`: a client's changes to the scene lights,
+    /// recorded (`lights::Lights::update`).
+    pub fn update_scene_lights(
+        &mut self,
+        client: &str,
+        states: &[crate::lights::SceneLight],
+        discard_client: bool,
+    ) {
+        let changed = self.lights.update(client, states, discard_client);
+        self.record(|r, _| changed.iter().for_each(|l| r.scene_light(l)));
     }
 
     /// Hands the recording, if any, what happened.
@@ -1146,6 +1171,8 @@ impl World {
         );
         self.actors.insert(spectator.id, spectator);
         self.create_traffic_lights();
+        let lamps = self.map.lamps();
+        self.lights.load(&lamps, self.weather.sun_altitude_angle());
         self.bump_static_version();
         self.map_changed = true;
         Ok(())
@@ -1720,6 +1747,7 @@ impl World {
         self.last_dt = dt;
         self.last_tick = Instant::now();
         self.frame += 1;
+        self.lights.tick(self.frame);
         self.elapsed += dt;
         let dtf = dt as f32;
         self.update_lights(dtf);
@@ -2103,7 +2131,9 @@ impl World {
         buf.extend_from_slice(&self.start.elapsed().as_secs_f64().to_le_bytes());
         put_f32(&mut buf, dt as f32);
         buf.extend_from_slice(&[0u8; 12]); // map origin (3 x i32)
-        let flags: u32 = if self.map_changed { 1 } else { 0 };
+
+        // SimulationState: MapChange (1 << 0), PendingLightUpdate (1 << 1).
+        let flags: u32 = (self.map_changed as u32) | ((self.lights.update_pending() as u32) << 1);
         if legacy {
             buf.extend_from_slice(&flags.to_le_bytes());
         } else {

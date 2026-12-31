@@ -18,7 +18,8 @@
 //! in cm/s, and velocities in m/s and angular velocities in deg/s
 //! (`AddActorKinematics`).
 //!
-//! What mini-carla has no counterpart for is left out: scene lights, and the
+//! Scene lights (street and building lights, `lights.rs`) are recorded when
+//! they change. What mini-carla has no counterpart for is left out: the
 //! vehicles' physics control (`additional_data`), whose record is a raw
 //! memory dump of LibCarla structs. Tyres report no rotation (as
 //! `get_wheel_pitch_angle` does). The replayer is not implemented.
@@ -207,6 +208,7 @@ pub struct Recorder {
     boxes: Vec<BoxRecord>,
     triggers: Vec<BoxRecord>,
     light_times: Vec<(ActorId, f32, f32, f32)>,
+    scene_lights: Vec<crate::lights::SceneLight>,
 }
 
 impl Recorder {
@@ -249,6 +251,7 @@ impl Recorder {
             boxes: vec![],
             triggers: vec![],
             light_times: vec![],
+            scene_lights: vec![],
         };
         for a in w.actors.values() {
             r.add_actor(w, a, a.tf);
@@ -304,6 +307,11 @@ impl Recorder {
 
     pub fn door(&mut self, id: ActorId, door: u8, open: bool) {
         self.doors.push((id, door, open));
+    }
+
+    /// `AddEventLightSceneChanged`: a street or building light changed.
+    pub fn scene_light(&mut self, light: &crate::lights::SceneLight) {
+        self.scene_lights.push(*light);
     }
 
     pub fn weather(&mut self, weather: &Weather) {
@@ -461,6 +469,25 @@ impl Recorder {
             put_u32(b, *id);
             put_u32(b, v.light_state);
         });
+        if !self.scene_lights.is_empty() {
+            // CarlaRecorderLightScene: id, intensity, FLinearColor, on, and
+            // the light's ELightType, written as the rpc::LightState group
+            // (None 0, Vehicle 1, Street 2, Building 3, Other 4). That
+            // assumes CarlaLight.h's ELightType starts with `Null = 0` and
+            // UCarlaLight casts it to the group directly, as remembered of
+            // CARLA's source; not confirmed here (no CARLA source offline).
+            // The queries do not read the byte.
+            records(&mut b, SCENE_LIGHT, &self.scene_lights, |b, l| {
+                put_i32(b, l.id as i32);
+                put_f32(b, l.intensity);
+                for c in l.color {
+                    put_f32(b, c as f32 / 255.0);
+                }
+                put_f32(b, 1.0);
+                put_bool(b, l.on);
+                b.push(l.group);
+            });
+        }
         records(&mut b, ANIM_VEHICLE_WHEELS, &vehicles, |b, (id, v)| {
             put_u32(b, *id);
             put_u32(b, v.wheels);
@@ -563,6 +590,7 @@ impl Recorder {
         self.boxes.clear();
         self.triggers.clear();
         self.light_times.clear();
+        self.scene_lights.clear();
         Ok(())
     }
 }
@@ -1523,6 +1551,46 @@ mod tests {
             "{blocked}"
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    /// Street lights the day/night cycle and a client switch, recorded as
+    /// CARLA's scene light changes.
+    #[test]
+    fn records_scene_light_changes() {
+        let mut w = world();
+        let name = format!("mini-carla-recorder-lights-{}.log", std::process::id());
+        let path = w.start_recorder(&name, false);
+        w.tick();
+        let n = w.lights.lights.len();
+        assert!(n > 0);
+        let mut night = w.weather.clone();
+        night.0[5] = -10.0;
+        w.set_weather(night);
+        w.tick();
+        let mut l = w.lights.lights[&1];
+        l.on = false;
+        l.intensity = 50.0;
+        l.color = [255, 0, 0];
+        w.update_scene_lights("localhost:2000", &[l], false);
+        w.tick();
+        w.recorder = None;
+        let info = query_info(Path::new(&path), true);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            info.contains(&format!(" Scene light changes: {n}\n")),
+            "{info}"
+        );
+        assert!(info.contains(" Scene light changes: 1\n"), "{info}");
+        assert!(
+            info.contains("  Id: 1 enabled: False intensity: 50 RGB_color: (1, 0, 0)\n"),
+            "{info}"
+        );
+        assert!(
+            info.contains("  Id: 2 enabled: True intensity: 8000"),
+            "{info}"
+        );
+        // Without changes, no scene light packet (as CARLA writes none).
+        assert_eq!(info.matches("Scene light changes").count(), 2, "{info}");
     }
 
     #[test]
