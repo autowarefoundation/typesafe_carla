@@ -34,7 +34,10 @@ For each blueprint CARLA 1.0 has, mini-carla carries its physics control
 (`data/carla-1.0-blueprints.json`, written by `tools/carla_blueprints.py`
 from a running CARLA 1.0) and drives it with Chaos's equations
 (`src/powertrain.rs`): engine torque = throttle² × the torque curve at the
-engine speed, which follows the wheels' through the gear; an automatic
+engine speed, which follows the wheels' through the gear. The curve is read
+as Chaos's engine holds it (`FillEngineSetup`): sampled from 0 rpm in steps
+of max RPM / 20, each sample over the curve's largest key, and read
+linearly between those samples, not between the curve's own keys; an automatic
 gearbox that shifts at the change-up/down speeds through neutral for the
 gear change time (none above a two-wheeler's first gear, whose change-up
 speed is its maximum); engine braking (engine speed × brake effect on every
