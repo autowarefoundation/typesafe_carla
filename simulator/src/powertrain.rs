@@ -28,6 +28,9 @@ const LINEAR_DAMPING: f32 = 0.01;
 const BREAKAWAY: f32 = 0.3;
 /// Chaos's engine speed follows the wheels' at this rate (1/s).
 const ENGINE_FOLLOW: f32 = 4.0;
+/// `FVehicleEngineConfig::FillEngineSetup` samples the torque curve in
+/// steps of `MaxRPM / 20` (its `NumSamples`).
+const TORQUE_CURVE_STEPS: f32 = 20.0;
 
 /// `data/carla-1.0-blueprints.json` (`tools/carla_blueprints.py`): CARLA
 /// 1.0's vehicles (physics control, box) and pedestrians (box).
@@ -46,8 +49,15 @@ pub struct Powertrain {
     max_torque: f32,
     max_rpm: f32,
     idle_rpm: f32,
-    /// The torque curve, normalised to its peak: (rpm, fraction).
-    curve: Vec<(f32, f32)>,
+    /// The torque curve as Chaos's engine holds it (`FNormalisedGraph`): the
+    /// physics control's curve sampled from 0 rpm in steps of `max_rpm` /
+    /// [`TORQUE_CURVE_STEPS`], each sample divided by the curve's largest key.
+    torque_graph: Vec<f32>,
+    /// `max_rpm` and `idle_rpm` as the engine's setup stores them: Chaos's
+    /// `FSimpleEngineConfig` keeps both as `uint16`, and its torque lookup
+    /// reads those.
+    engine_max_rpm: f32,
+    engine_idle_rpm: f32,
     gears: Vec<f32>,
     reverse: f32,
     final_ratio: f32,
@@ -98,6 +108,54 @@ fn pairs(v: &Json, k: &str) -> Vec<(f32, f32)> {
         .unwrap_or_default()
 }
 
+/// UE's `FRichCurve::Eval` over linear keys (those CARLA's physics control
+/// adds), searching them in the order they are stored, as UE does: a lower
+/// bound by time, clamped to the first and last key's value outside them.
+fn eval_curve(keys: &[(f32, f32)], x: f32) -> f32 {
+    match keys {
+        [] => 0.0,
+        [only] => only.1,
+        [first, ..] if x < first.0 => first.1,
+        [.., last] if x > last.0 => last.1,
+        _ => {
+            let (mut first, mut count) = (1, keys.len() - 2);
+            while count > 0 {
+                let step = count / 2;
+                let middle = first + step;
+                if x >= keys[middle].0 {
+                    first = middle + 1;
+                    count -= step + 1;
+                } else {
+                    count = step;
+                }
+            }
+            let ((t0, v0), (t1, v1)) = (keys[first - 1], keys[first]);
+            if t1 - t0 > 0.0 {
+                v0 + (v1 - v0) * ((x - t0) / (t1 - t0))
+            } else {
+                v0
+            }
+        }
+    }
+}
+
+/// The torque curve as `FVehicleEngineConfig::FillEngineSetup` hands it to
+/// Chaos's engine: from 0, in float steps of `max_rpm / 20` while at most
+/// `max_rpm` (21 samples, or 20 where the float sum passes `max_rpm`), each
+/// the curve there over its largest key (`FRichCurve::GetValueRange`).
+fn sample_torque_curve(keys: &[(f32, f32)], max_rpm: f32, peak: f32) -> Vec<f32> {
+    let step = max_rpm / TORQUE_CURVE_STEPS;
+    let mut graph = Vec::new();
+    if step > 0.0 && step.is_finite() {
+        let mut x = 0.0f32;
+        while x <= max_rpm {
+            graph.push(eval_curve(keys, x) / peak);
+            x += step;
+        }
+    }
+    graph
+}
+
 fn floats(v: &Json, k: &str) -> Vec<f32> {
     v.get(k)
         .and_then(Json::as_array)
@@ -122,10 +180,12 @@ impl Powertrain {
             return None;
         }
         let curve = pairs(v, "torque_curve");
-        let peak = curve.iter().map(|p| p.1).fold(0.0f32, f32::max);
+        let peak = curve.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
         if peak <= 0.0 {
             return None;
         }
+        let max_rpm = f(v, "max_rpm")?;
+        let idle_rpm = f(v, "idle_rpm").unwrap_or(750.0);
         // Chaos's differential: 1 all-wheel, 2 front-wheel, 3 rear-wheel drive.
         let diff = v
             .get("differential_type")
@@ -160,9 +220,13 @@ impl Powertrain {
         Some(Powertrain {
             mass: f(v, "mass")?,
             max_torque: f(v, "max_torque")?,
-            max_rpm: f(v, "max_rpm")?,
-            idle_rpm: f(v, "idle_rpm").unwrap_or(750.0),
-            curve: curve.iter().map(|(x, y)| (*x, y / peak)).collect(),
+            max_rpm,
+            idle_rpm,
+            torque_graph: sample_torque_curve(&curve, max_rpm, peak),
+            // The float to uint16 conversion truncates (Rust's `as` also
+            // saturates, where C++ leaves it undefined).
+            engine_max_rpm: f32::from(max_rpm as u16),
+            engine_idle_rpm: f32::from(idle_rpm as u16),
             gears: floats(v, "forward_gear_ratios"),
             reverse: floats(v, "reverse_gear_ratios")
                 .first()
@@ -226,22 +290,26 @@ impl Powertrain {
             .cloned()
     }
 
-    /// Engine torque at `rpm` with the throttle wide open (N m).
+    /// Engine torque at `rpm` with the throttle wide open (N m), as
+    /// `FSimpleEngineSim::GetTorqueFromRPM` reads it: none within 1 rpm of
+    /// the top, otherwise the rpm held to the idle and top speeds and the
+    /// sampled curve (`FNormalisedGraph::GetValue`) read in steps of the top
+    /// speed over one less than its samples, linearly between them.
     fn torque(&self, rpm: f32) -> f32 {
-        let rpm = rpm.clamp(self.idle_rpm, self.max_rpm);
-        if (rpm - self.max_rpm).abs() < 1.0 {
+        let max_rpm = self.engine_max_rpm;
+        let g = &self.torque_graph;
+        if (rpm - max_rpm).abs() < 1.0 || max_rpm == 0.0 || g.len() < 2 {
             return 0.0;
         }
-        let c = &self.curve;
-        let y = if rpm <= c[0].0 {
-            c[0].1
-        } else if rpm >= c[c.len() - 1].0 {
-            c[c.len() - 1].1
+        let rpm = rpm.clamp(self.engine_idle_rpm.min(max_rpm), max_rpm);
+        let step = max_rpm / (g.len() - 1) as f32;
+        // C++'s float to int conversion truncates.
+        let index = (rpm / step) as usize;
+        let ramp = (rpm - index as f32 * step) / step;
+        let y = if index >= g.len() - 1 {
+            g[g.len() - 1]
         } else {
-            c.windows(2)
-                .find(|w| rpm <= w[1].0)
-                .map(|w| w[0].1 + (w[1].1 - w[0].1) * (rpm - w[0].0) / (w[1].0 - w[0].0))
-                .unwrap_or(c[0].1)
+            g[index] * (1.0 - ramp) + g[index + 1] * ramp
         };
         y * self.max_torque
     }
@@ -413,6 +481,90 @@ mod tests {
         assert_eq!(from_rest_on("vehicle.mini.cooper", 2.7, 0.3, 3.0), 0.0);
         // Without a drive, a vehicle at rest stays put on a grade.
         assert_eq!(from_rest_on("vehicle.mini.cooper", -2.7, 0.0, 3.0), 0.0);
+    }
+
+    /// A made-up car with the torque curve `keys` (rpm, N m), in the shape
+    /// of a physics control entry.
+    fn synthetic(keys: &[(f32, f32)], max_torque: f32, max_rpm: f32) -> Powertrain {
+        let curve: Vec<Json> = keys
+            .iter()
+            .map(|(x, y)| serde_json::json!({"x": x, "y": y}))
+            .collect();
+        let wheel = |axle: i64, x: f32| {
+            serde_json::json!({"axle_type": axle, "offset_x": x, "wheel_radius": 30.0,
+                "max_brake_torque": 1000.0, "affected_by_brake": true,
+                "friction_force_multiplier": 3.0})
+        };
+        Powertrain::from_json(&serde_json::json!({
+            "mass": 1000.0, "max_torque": max_torque, "max_rpm": max_rpm, "idle_rpm": 800.0,
+            "torque_curve": curve, "forward_gear_ratios": [3.0, 2.0, 1.4, 1.0],
+            "final_ratio": 4.0, "transmission_efficiency": 0.9,
+            "change_up_rpm": 4500.0, "change_down_rpm": 2000.0,
+            "differential_type": 1, "drag_coefficient": 0.0,
+            "wheels": [wheel(1, 130.0), wheel(1, 130.0), wheel(2, -130.0), wheel(2, -130.0)],
+        }))
+        .unwrap()
+    }
+
+    /// Rises to its peak at 1650 rpm, between two samples of a 6000 rpm
+    /// engine (every 300 rpm), holds it to 4000 and falls to the top.
+    const KNEE: [(f32, f32); 4] = [
+        (0.0, 100.0),
+        (1650.0, 250.0),
+        (4000.0, 250.0),
+        (6000.0, 150.0),
+    ];
+
+    #[test]
+    fn samples_the_torque_curve_as_fill_engine_setup_does() {
+        let p = synthetic(&KNEE, 400.0, 6000.0);
+        // From 0 to max_rpm in steps of max_rpm / 20: 21 samples.
+        assert_eq!(p.torque_graph.len(), 21);
+        // Each sample is the curve there over its largest key, not over max_torque.
+        assert_eq!(p.torque_graph[0], 100.0 / 250.0);
+        assert_eq!(p.torque_graph[6], 1.0);
+        assert!((p.torque_graph[5] - eval_curve(&KNEE, 1500.0) / 250.0).abs() < 1e-6);
+        assert_eq!(p.torque_graph[20], 150.0 / 250.0);
+        // On a sample the engine gives the curve's value scaled to max_torque.
+        assert!((p.torque(1800.0) - 400.0).abs() < 1e-3);
+        // At the knee it reads the line between the samples either side of
+        // it, below the peak the curve's keys reach there.
+        let (below, above) = (p.torque(1500.0), p.torque(1800.0));
+        assert!((p.torque(1650.0) - (below + above) / 2.0).abs() < 1e-3);
+        assert!(p.torque(1650.0) < 400.0 - 10.0);
+        // Idle holds the rpm up; within 1 rpm of the top the torque is cut.
+        assert_eq!(p.torque(100.0), p.torque(800.0));
+        assert_eq!(p.torque(5999.5), 0.0);
+        assert!(p.torque(5990.0) > 0.0);
+    }
+
+    #[test]
+    fn a_float_step_past_max_rpm_leaves_20_samples_read_over_19_steps() {
+        // 1003 / 20 in float steps sums past 1003 on the last step.
+        let p = synthetic(&[(0.0, 0.0), (1003.0, 1003.0)], 1003.0, 1003.0);
+        assert_eq!(p.torque_graph.len(), 20);
+        // The engine still reads the graph over max_rpm / (samples - 1): the
+        // sample taken at 18 x 1003 / 20 rpm stands at 18 x 1003 / 19 rpm.
+        let at = 18.0 * 1003.0f32 / 19.0;
+        assert!((p.torque(at) - 18.0 * 1003.0 / 20.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn the_engine_reads_max_and_idle_rpm_as_whole_numbers() {
+        // FSimpleEngineConfig keeps them as uint16.
+        let p = synthetic(&KNEE, 400.0, 6000.7);
+        assert_eq!(p.engine_max_rpm, 6000.0);
+        assert_eq!(p.torque(6000.5), 0.0);
+    }
+
+    #[test]
+    fn evaluates_keys_in_the_order_they_are_stored() {
+        // A lower bound by time, as FRichCurve::Eval searches, on keys out of order.
+        let keys = [(0.0, 0.0), (3000.0, 30.0), (1000.0, 10.0), (4000.0, 40.0)];
+        // 2000 rpm: the search lands between the last two keys.
+        assert_eq!(eval_curve(&keys, 2000.0), 10.0 + 30.0 * (1000.0 / 3000.0));
+        assert_eq!(eval_curve(&keys, -1.0), 0.0);
+        assert_eq!(eval_curve(&keys, 5000.0), 40.0);
     }
 
     // CARLA 1.0's step responses (probe on EuroNcapTrack, dt 0.05).
