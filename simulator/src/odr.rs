@@ -466,6 +466,17 @@ impl OpenDrive {
 
     /// The drivable lane at a CARLA point (`z` picks between stacked roads).
     pub fn locate(&self, x: f64, y: f64, z: f64) -> Option<RoadPos> {
+        self.locate_within(x, y, z, f64::INFINITY)
+    }
+
+    /// [`Self::locate`], but `None` where the nearest lane is farther than
+    /// `reach` (m, its [`RoadPos::dist`]) from the point, without asking for
+    /// the surface height there. Off a lane, that height is a search for the
+    /// road surface nearest the point in 3D, whose cost grows with the roads
+    /// within the point's distance to it: under a large map (where clients
+    /// park actors out of the scene) that is every road, for an answer a
+    /// caller that only takes a lane within `reach` throws away.
+    pub fn locate_within(&self, x: f64, y: f64, z: f64, reach: f64) -> Option<RoadPos> {
         let p = to_odr(x, y, z);
         let (id, proj) = self.net.nearest_lane(p)?;
         let lane = self.net.lane(id)?;
@@ -477,6 +488,10 @@ impl OpenDrive {
         } else {
             0.0
         };
+        let dist = lateral.max(along) as f64;
+        if dist > reach {
+            return None;
+        }
         let speed = self.net.speed_limit_at(id, proj.s).and_then(|l| match l {
             SpeedLimit::Max(ms) => Some(ms as f64 * 3.6),
             SpeedLimit::Unlimited => None,
@@ -491,7 +506,7 @@ impl OpenDrive {
             },
             slope: self.lane_slope(lane, proj.s),
             lane_yaw: Self::travel_yaw(lane, sample.heading),
-            dist: (lateral.max(along)) as f64,
+            dist,
             speed_limit_kmh: speed,
         })
     }
@@ -866,6 +881,33 @@ mod tests {
         assert!((q.slope + 0.1).abs() < 1e-3);
         // Sidewalk height.
         assert!((od.height(20.0, 4.5, 3.0).unwrap() - 3.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn locate_within_is_locate_held_to_its_reach() {
+        let od = OpenDrive::parse(XODR).unwrap();
+        // On a lane, beside one, past its end, far off the roads, and under
+        // the map: the same answer as `locate` within the reach, none past it.
+        for (x, y, z) in [
+            (20.0, 1.75, 3.0),
+            (20.0, 12.0, 3.0),
+            (20.0, 40.0, 3.0),
+            (-15.0, 1.75, 0.0),
+            (20.0, 400.0, 0.0),
+            (20.0, 1.75, -2000.0),
+            (20.0, 25.0, -2000.0),
+            (300.0, 300.0, -2000.0),
+        ] {
+            let all = od.locate(x, y, z).unwrap();
+            for reach in [0.0, 10.0, 30.0, f64::INFINITY] {
+                let held = od.locate_within(x, y, z, reach);
+                assert_eq!(
+                    held.as_ref().map(|p| (p.z, p.slope, p.lane_yaw, p.dist)),
+                    (all.dist <= reach).then_some((all.z, all.slope, all.lane_yaw, all.dist)),
+                    "({x}, {y}, {z}) within {reach} m"
+                );
+            }
+        }
     }
 
     #[test]

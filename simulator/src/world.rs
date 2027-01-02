@@ -76,6 +76,9 @@ const RESNAP_DISTANCE: f32 = 0.01;
 /// nothing in CARLA lifts a body through the ground, so one placed under the
 /// map (where clients park actors out of the scene) remains under it.
 const BURIED_DEPTH: f32 = 10.0;
+/// A vehicle farther than this (m) from the nearest lane is off the road:
+/// it keeps its height and pitch, and has no lane.
+const LANE_REACH: f64 = 30.0;
 
 // rpc::TrafficLightState
 /// How long a vehicle that entered a stop sign's box reads a red light
@@ -589,8 +592,8 @@ fn snap_to_ground(map: &OpenDrive, a: &mut Actor) {
     match &mut a.kind {
         Kind::Vehicle(v) => {
             v.road = map
-                .locate(l.x as f64, l.y as f64, l.z as f64)
-                .filter(|p| p.dist <= 30.0 && l.z > p.z as f32 - BURIED_DEPTH);
+                .locate_within(l.x as f64, l.y as f64, l.z as f64, LANE_REACH)
+                .filter(|p| l.z > p.z as f32 - BURIED_DEPTH);
             if let Some(pos) = &v.road {
                 a.tf.location.z = pos.z as f32;
                 // Pitch from the road gradient along the vehicle's heading.
@@ -2807,6 +2810,31 @@ mod tests {
             .unwrap_err()
             .contains("rendering"));
         assert!(w.spawn(desc("sensor.lidar.ray_cast"), sp, 0).is_err());
+    }
+
+    #[test]
+    fn a_vehicle_parked_under_the_map_stays_there() {
+        let mut w = world();
+        // Under a lane, and under the map away from every lane: neither is
+        // lifted to the road, nor given a lane.
+        let sp = w.spawn_points[0];
+        let mut under = sp;
+        under.location.z -= 2000.0;
+        let mut away = under;
+        away.location.y += 5000.0;
+        for tf in [under, away] {
+            let id = w.spawn(desc("vehicle.ue4.audi.tt"), tf, 0).unwrap();
+            let a = &w.actors[&id];
+            assert_eq!(a.tf.location, tf.location);
+            let Kind::Vehicle(v) = &a.kind else { panic!() };
+            assert!(v.road.is_none());
+        }
+        // On the road, it takes its lane.
+        let id = w.spawn(desc("vehicle.ue4.audi.tt"), sp, 0).unwrap();
+        let Kind::Vehicle(v) = &w.actors[&id].kind else {
+            panic!()
+        };
+        assert!(v.road.is_some());
     }
 
     /// The spawn point `ahead` metres in front of `sp`, along its yaw.
